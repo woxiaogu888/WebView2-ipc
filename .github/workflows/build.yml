@@ -27,9 +27,11 @@ jobs:
             exit /b 1
           )
           call "%VS%\VC\Auxiliary\Build\vcvars32.bat"
-          cl /nologo /EHsc /LD /MT /std:c++17 /O2 /I"WebView2SDK\build\native\include" /DWEBVIEW2BRIDGE_EXPORTS /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX WebView2Bridge.cpp WebView2Bridge.def /link /OUT:WebView2Bridge.dll "WebView2SDK\build\native\x86\WebView2Loader.dll.lib" ole32.lib user32.lib shell32.lib advapi32.lib
+          cl /nologo /EHsc /LD /MT /std:c++17 /O2 /I"WebView2SDK\build\native\include" /DWEBVIEW2BRIDGE_EXPORTS /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX WebView2Bridge.cpp WebView2Bridge.def /link /OUT:WebView2Bridge.dll "WebView2SDK\build\native\x86\WebView2Loader.dll.lib" ole32.lib user32.lib shell32.lib advapi32.lib > build.log 2>&1
           if errorlevel 1 (
             echo BUILD FAILED
+            type build.log
+            for /f "delims=" %%L in (build.log) do echo ::error file=WebView2Bridge.cpp::%%L
             exit /b 1
           )
           if not exist WebView2Bridge.dll (
