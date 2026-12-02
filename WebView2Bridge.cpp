@@ -11,7 +11,6 @@
 #include "WebView2Bridge.h"
 
 #include <WebView2.h>
-#include <wrl.h>
 #include <string>
 #include <deque>
 #include <mutex>
@@ -21,17 +20,15 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 
-using namespace Microsoft::WRL;
-
 #define WM_APP_API_DISPATCH    (WM_APP + 1)
 #define WM_APP_FLUSH_CALLBACK  (WM_APP + 2)
 
 static HWND g_hostWnd = nullptr;
 static HWND g_msgWnd = nullptr;
 static std::wstring g_startUrl;
-static ComPtr<ICoreWebView2Environment> g_env;
-static ComPtr<ICoreWebView2Controller> g_controller;
-static ComPtr<ICoreWebView2> g_webview;
+static ICoreWebView2Environment* g_env = nullptr;
+static ICoreWebView2Controller* g_controller = nullptr;
+static ICoreWebView2* g_webview = nullptr;
 static EventRegistrationToken g_msgToken;
 static ApiDispatcher g_dispatcher = nullptr;
 static std::atomic<int> g_sessionId{ 1 };
@@ -186,7 +183,7 @@ static LRESULT CALLBACK MsgWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::lock_guard<std::mutex> lock(g_cbMutex);
             batch.swap(g_cbQueue);
         }
-        if (g_webview.Get()) {
+        if (g_webview) {
             for (const auto& t : batch) {
                 std::string json = "{\"dir\":\"h2e\",\"type\":\"callback\",\"callId\":"
                     + std::to_string(t.contextId)
@@ -212,6 +209,100 @@ static bool CreateMsgWindow() {
     return g_msgWnd != nullptr;
 }
 
+/* ============================================================
+ * 手写 COM 回调类（不依赖 WRL::Callback，兼容新版纯 C 的 WebView2.h）
+ * ============================================================ */
+class WebMessageHandler : public ICoreWebView2WebMessageReceivedEventHandler {
+    LONG ref_;
+public:
+    WebMessageHandler() : ref_(1) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2WebMessageReceivedEventHandler) {
+            *ppv = static_cast<ICoreWebView2WebMessageReceivedEventHandler*>(this);
+            AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) override {
+        LPWSTR json = nullptr;
+        if (SUCCEEDED(args->get_WebMessageAsJson(&json)) && json) {
+            HandleWebMessage(WideToUtf8(json));
+            CoTaskMemFree(json);
+        }
+        return S_OK;
+    }
+};
+
+class ControllerCompletedHandler : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
+    LONG ref_;
+public:
+    ControllerCompletedHandler() : ref_(1) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) {
+            *ppv = static_cast<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*>(this);
+            AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller* ctrl) override {
+        if (FAILED(result) || !ctrl) return result;
+        g_controller = ctrl;
+        ctrl->AddRef();
+        ctrl->get_CoreWebView2(&g_webview);
+        if (g_webview) {
+            WebMessageHandler* h = new WebMessageHandler();
+            g_webview->add_WebMessageReceived(h, &g_msgToken);
+            h->Release();
+            RECT rc = {};
+            GetClientRect(g_hostWnd, &rc);
+            g_controller->put_Bounds(rc);
+            g_webview->Navigate(g_startUrl.c_str());
+            g_ready = true;
+        }
+        return S_OK;
+    }
+};
+
+class EnvCompletedHandler : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
+    LONG ref_;
+public:
+    EnvCompletedHandler() : ref_(1) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler) {
+            *ppv = static_cast<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*>(this);
+            AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Environment* env) override {
+        if (FAILED(result) || !env) return result;
+        g_env = env;
+        env->AddRef();
+        ControllerCompletedHandler* h = new ControllerCompletedHandler();
+        HRESULT hr = env->CreateCoreWebView2Controller(g_hostWnd, h);
+        h->Release();
+        return hr;
+    }
+};
+
 /* ---------------- 导出函数 ---------------- */
 BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, const char* startUrlGbk) {
     if (!hostWnd || !IsWindow(hostWnd)) return 0;
@@ -222,37 +313,10 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
     if (!udf.empty()) CreateDirectoryW(udf.c_str(), nullptr);
     if (!CreateMsgWindow()) return 0;
 
+    EnvCompletedHandler* handler = new EnvCompletedHandler();
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
-        nullptr, udf.empty() ? nullptr : udf.c_str(), nullptr,
-        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
-                if (FAILED(result)) return result;
-                g_env = env;
-                return env->CreateCoreWebView2Controller(
-                    g_hostWnd,
-                    Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
-                            if (FAILED(hr2)) return hr2;
-                            g_controller = ctrl;
-                            ctrl->get_CoreWebView2(&g_webview);
-                            g_webview->AddWebMessageReceived(
-                                Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-                                    [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
-                                        LPWSTR json = nullptr;
-                                        if (SUCCEEDED(args->get_WebMessageAsJson(&json)) && json) {
-                                            HandleWebMessage(WideToUtf8(json));
-                                            CoTaskMemFree(json);
-                                        }
-                                        return S_OK;
-                                    }).Get(), &g_msgToken);
-                            RECT rc = {};
-                            GetClientRect(g_hostWnd, &rc);
-                            ctrl->put_Bounds(rc);
-                            g_webview->Navigate(g_startUrl.c_str());
-                            g_ready = true;
-                            return S_OK;
-                        }).Get());
-            }).Get());
+        nullptr, udf.empty() ? nullptr : udf.c_str(), nullptr, handler);
+    handler->Release();
     return SUCCEEDED(hr) ? 1 : 0;
 }
 
@@ -275,18 +339,18 @@ BRIDGE_API void BRIDGE_CALL SW_Callback(int sessionId, int contextId, const char
 }
 
 BRIDGE_API void BRIDGE_CALL SW_ExecuteScript(const char* scriptGbk) {
-    if (!g_webview.Get() || !scriptGbk) return;
+    if (!g_webview || !scriptGbk) return;
     std::wstring script = Utf8ToWide(GbkToUtf8(scriptGbk));
     g_webview->ExecuteScript(script.c_str(), nullptr);
 }
 
 BRIDGE_API void BRIDGE_CALL SW_Navigate(const char* urlGbk) {
-    if (!g_webview.Get() || !urlGbk) return;
+    if (!g_webview || !urlGbk) return;
     g_webview->Navigate(Utf8ToWide(GbkToUtf8(urlGbk)).c_str());
 }
 
 BRIDGE_API void BRIDGE_CALL SW_Resize(int x, int y, int width, int height) {
-    if (!g_controller.Get()) return;
+    if (!g_controller) return;
     RECT rc = { x, y, x + width, y + height };
     g_controller->put_Bounds(rc);
 }
@@ -298,8 +362,8 @@ BRIDGE_API int BRIDGE_CALL SW_IsReady() {
 BRIDGE_API void BRIDGE_CALL SW_Shutdown() {
     g_ready = false;
     g_dispatcher = nullptr;
-    g_controller.Reset();
-    g_webview.Reset();
-    g_env.Reset();
+    if (g_webview) { g_webview->Release(); g_webview = nullptr; }
+    if (g_controller) { g_controller->Release(); g_controller = nullptr; }
+    if (g_env) { g_env->Release(); g_env = nullptr; }
     if (g_msgWnd) { DestroyWindow(g_msgWnd); g_msgWnd = nullptr; }
 }
