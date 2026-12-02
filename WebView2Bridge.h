@@ -1,0 +1,62 @@
+/*
+ * WebView2Bridge - 自研易语言 WebView2 桥接 DLL
+ * 完全自主实现 yisinwv.api + JSON + 异步回调协议，不依赖第三方封装库
+ *
+ * 编码约定（重要）：
+ *   所有跨易语言边界的 char* 均为 GBK/ANSI（易语言"文本型"）
+ *   DLL 内部与 WebView2 之间使用 UTF-8 / UTF-16
+ *
+ * 编译依赖：Microsoft.Web.WebView2 (NuGet) + Windows SDK
+ * 调用约定：__stdcall，便于易语言直接声明
+ */
+
+#pragma once
+#include <windows.h>
+
+#ifdef WEBVIEW2BRIDGE_EXPORTS
+#define BRIDGE_API extern "C" __declspec(dllexport)
+#else
+#define BRIDGE_API extern "C" __declspec(dllimport)
+#endif
+
+#define BRIDGE_CALL __stdcall
+
+/*
+ * 易语言统一入口子程序签名（5 参数，与现有 SuperView 事件子程序一致）
+ *   sessionId    - 会话 ID（保留，兼容原协议）
+ *   contextId    - 上下文 ID = 前端 callId，原样回传用于匹配 Promise
+ *   apiName      - API 名称，如 "user_login"
+ *   paramsJson   - 前端参数 JSON 文本（GBK），可直接用 类_json.解析()
+ *   callbackName - 回调标识，如 "cb_12"，原样回传给 SW_Callback
+ */
+typedef void (BRIDGE_CALL *ApiDispatcher)(
+    int sessionId,
+    int contextId,
+    const char* apiName,
+    const char* paramsJson,
+    const char* callbackName
+);
+
+/* 初始化：创建 WebView2 环境 + 控制器 + 消息桥。成功返回 1 */
+BRIDGE_API int  BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, const char* startUrlGbk);
+
+/* 注册唯一分发入口（只需调用一次） */
+BRIDGE_API void BRIDGE_CALL SW_SetDispatcher(ApiDispatcher dispatcher);
+
+/* 业务处理完毕后回调前端：resultJson 为 GBK 编码的 JSON 文本或纯文本 */
+BRIDGE_API void BRIDGE_CALL SW_Callback(int sessionId, int contextId, const char* callbackName, const char* resultJson);
+
+/* 主动执行 JS 脚本 */
+BRIDGE_API void BRIDGE_CALL SW_ExecuteScript(const char* scriptGbk);
+
+/* 导航到新地址 */
+BRIDGE_API void BRIDGE_CALL SW_Navigate(const char* urlGbk);
+
+/* 调整 WebView 在宿主窗口中的位置和大小 */
+BRIDGE_API void BRIDGE_CALL SW_Resize(int x, int y, int width, int height);
+
+/* 引擎是否就绪 */
+BRIDGE_API int  BRIDGE_CALL SW_IsReady();
+
+/* 释放资源 */
+BRIDGE_API void BRIDGE_CALL SW_Shutdown();

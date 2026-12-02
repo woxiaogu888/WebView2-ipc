@@ -1,0 +1,11 @@
+; WebView2Bridge.def - 32 位 stdcall 导出（易语言只能调用 32 位 DLL）
+LIBRARY WebView2Bridge
+EXPORTS
+    SW_Init           = _SW_Init@12           @1
+    SW_SetDispatcher  = _SW_SetDispatcher@4   @2
+    SW_Callback       = _SW_Callback@16       @3
+    SW_ExecuteScript  = _SW_ExecuteScript@4   @4
+    SW_Navigate       = _SW_Navigate@4        @5
+    SW_Resize         = _SW_Resize@16         @6
+    SW_IsReady        = _SW_IsReady@0         @7
+    SW_Shutdown       = _SW_Shutdown@0        @8
