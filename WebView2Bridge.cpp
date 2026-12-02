@@ -10,6 +10,7 @@
 #define WEBVIEW2BRIDGE_EXPORTS
 #include "WebView2Bridge.h"
 
+#include <WebView2.h>
 #include <wrl.h>
 #include <string>
 #include <deque>
@@ -185,7 +186,7 @@ static LRESULT CALLBACK MsgWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::lock_guard<std::mutex> lock(g_cbMutex);
             batch.swap(g_cbQueue);
         }
-        if (g_webview) {
+        if (g_webview.Get()) {
             for (const auto& t : batch) {
                 std::string json = "{\"dir\":\"h2e\",\"type\":\"callback\",\"callId\":"
                     + std::to_string(t.contextId)
@@ -274,18 +275,18 @@ BRIDGE_API void BRIDGE_CALL SW_Callback(int sessionId, int contextId, const char
 }
 
 BRIDGE_API void BRIDGE_CALL SW_ExecuteScript(const char* scriptGbk) {
-    if (!g_webview || !scriptGbk) return;
+    if (!g_webview.Get() || !scriptGbk) return;
     std::wstring script = Utf8ToWide(GbkToUtf8(scriptGbk));
     g_webview->ExecuteScript(script.c_str(), nullptr);
 }
 
 BRIDGE_API void BRIDGE_CALL SW_Navigate(const char* urlGbk) {
-    if (!g_webview || !urlGbk) return;
+    if (!g_webview.Get() || !urlGbk) return;
     g_webview->Navigate(Utf8ToWide(GbkToUtf8(urlGbk)).c_str());
 }
 
 BRIDGE_API void BRIDGE_CALL SW_Resize(int x, int y, int width, int height) {
-    if (!g_controller) return;
+    if (!g_controller.Get()) return;
     RECT rc = { x, y, x + width, y + height };
     g_controller->put_Bounds(rc);
 }
