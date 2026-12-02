@@ -1,0 +1,39 @@
+name: Build WebView2Bridge DLL
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download WebView2 SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2' -OutFile sdk.nupkg
+          Expand-Archive sdk.nupkg WebView2SDK -Force
+          if (-not (Test-Path 'WebView2SDK/build/native/include/WebView2.h')) { throw 'SDK unpack failed' }
+
+      - name: Build x86 DLL
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          if not defined VS (
+            echo VS with C++ x86 tools not found
+            exit /b 1
+          )
+          call "%VS%\VC\Auxiliary\Build\vcvars32.bat"
+          cl /nologo /EHsc /LD /MT /std:c++17 /O2 /I"WebView2SDK\build\native\include" /DWEBVIEW2BRIDGE_EXPORTS /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX WebView2Bridge.cpp WebView2Bridge.def /link /OUT:WebView2Bridge.dll "WebView2SDK\build\native\x86\WebView2Loader.lib" ole32.lib user32.lib shell32.lib advapi32.lib
+          copy /Y "WebView2SDK\build\native\x86\WebView2Loader.dll" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WebView2Bridge-win32
+          path: |
+            WebView2Bridge.dll
+            WebView2Loader.dll
+          if-no-files-found: error
