@@ -9,3 +9,5 @@ EXPORTS
     SW_Resize         = _SW_Resize@16         @6
     SW_IsReady        = _SW_IsReady@0         @7
     SW_Shutdown       = _SW_Shutdown@0        @8
+    SW_SetOption      = _SW_SetOption@8       @9
+    SW_SetConfig      = _SW_SetConfig@4       @10
