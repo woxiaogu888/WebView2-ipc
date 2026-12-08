@@ -58,5 +58,23 @@ BRIDGE_API void BRIDGE_CALL SW_Resize(int x, int y, int width, int height);
 /* 引擎是否就绪 */
 BRIDGE_API int  BRIDGE_CALL SW_IsReady();
 
+/* ---------- 启动配置（易语言友好） ----------
+ *
+ * SW_SetOption(name, value)：单项设置，推荐。可在 SW_Init 之前调用
+ *   （初始化时自动应用），也可在就绪后随时调用立即生效。
+ *   name 可选（不区分大小写）：
+ *     "contextMenu"     右键菜单      1=允许 0=禁止（默认允许）
+ *     "devTools"        开发者工具    1=允许 0=禁止（默认允许）
+ *     "acceleratorKeys" 浏览器快捷键  1=允许 0=禁止（F12/Ctrl+Shift+I 等）
+ *     "zoom"            缩放          1=允许 0=禁止（Ctrl+滚轮/双指）
+ *     "statusBar"       状态栏        1=显示 0=隐藏
+ *     "scriptDialogs"   alert/confirm 1=允许 0=禁止
+ *
+ * SW_SetConfig(json)：批量设置 + 自定义 UA，需在 SW_Init 之前调用。
+ *   JSON 字段同上，另加 "userAgent": "自定义UA字符串"。
+ */
+BRIDGE_API void BRIDGE_CALL SW_SetOption(const char* nameGbk, int value);
+BRIDGE_API void BRIDGE_CALL SW_SetConfig(const char* configJsonGbk);
+
 /* 释放资源 */
 BRIDGE_API void BRIDGE_CALL SW_Shutdown();
