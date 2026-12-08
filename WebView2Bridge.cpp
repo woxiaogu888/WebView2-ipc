@@ -7,8 +7,17 @@
  *   隐藏窗口的 WndProc 在 UI 线程调用易语言 5 参数入口子程序
  *   SW_Callback 可在任意线程调用 -> 入队 -> 投递到隐藏窗口 -> UI 线程 PostWebMessageAsJson
  */
+#ifndef WEBVIEW2BRIDGE_EXPORTS
 #define WEBVIEW2BRIDGE_EXPORTS
+#endif
 #include "WebView2Bridge.h"
+
+/* WebView2.h 用到 interface 宏（typedef interface ICoreWebView2 ...）。
+   新版 Windows SDK / VS2026 在纯 C++ 模式下可能不再定义它，
+   这里显式补齐，避免 SDK 头第54行报 C4430/C2146。 */
+#ifndef interface
+#define interface struct
+#endif
 
 #include <WebView2.h>
 #include <string>
