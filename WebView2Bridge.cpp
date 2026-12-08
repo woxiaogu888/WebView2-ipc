@@ -374,6 +374,9 @@ public:
 /* COM 字符串必须返回 CoTaskMemAlloc 分配的空串，不能返回 nullptr，
    否则 WebView2 Loader 调用 wcslen 时会崩或返回 E_INVALIDARG 导致初始化失败。 */
 static LPWSTR AllocComString(const std::wstring& s) {
+    /* 与官方 AutoCoMemString::Copy() 一致：未设置的字符串返回 nullptr + S_OK。
+       返回空串 L"" 会让 Loader 解析 TargetCompatibleBrowserVersion 失败 (E_INVALIDARG)。 */
+    if (s.empty()) return nullptr;
     LPWSTR p = (LPWSTR)CoTaskMemAlloc((s.size() + 1) * sizeof(wchar_t));
     if (p) memcpy(p, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
     return p;
@@ -397,6 +400,9 @@ public:
     EnvOptions() : ref_(1) {
         std::lock_guard<std::mutex> lock(g_browserArgsMutex);
         args_ = g_browserArgs;
+        /* Loader 会解析该版本号，必须合法。用较低版本兼容几乎所有 Runtime。
+           官方默认值为 SDK 对应版本（如 158.x），此处取更保守的 100.x。 */
+        version_ = L"100.0.1185.39";
         ComLog(L"EnvOptions constructed with args");
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -418,7 +424,7 @@ public:
         ComLog(L"get_AdditionalBrowserArguments");
         if (!value) return E_POINTER;
         *value = AllocComString(args_);
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return S_OK;   /* 未设置时返回 nullptr+S_OK，与官方一致 */
     }
     HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR value) override {
         ComLog(value ? L"put_AdditionalBrowserArguments" : L"put_AdditionalBrowserArguments(NULL)");
@@ -429,7 +435,7 @@ public:
         ComLog(L"get_Language");
         if (!value) return E_POINTER;
         *value = AllocComString(language_);
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR value) override {
         language_ = value ? value : L""; return S_OK;
@@ -438,7 +444,7 @@ public:
         ComLog(L"get_TargetCompatibleBrowserVersion");
         if (!value) return E_POINTER;
         *value = AllocComString(version_);
-        return *value ? S_OK : E_OUTOFMEMORY;
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR value) override {
         version_ = value ? value : L""; return S_OK;
