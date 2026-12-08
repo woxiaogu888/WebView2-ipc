@@ -25,12 +25,14 @@
 #include <mutex>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 
 #define WM_APP_API_DISPATCH    (WM_APP + 1)
 #define WM_APP_FLUSH_CALLBACK  (WM_APP + 2)
+#define WM_APP_APPLY_CONFIG    (WM_APP + 3)
 
 static HWND g_hostWnd = nullptr;
 static HWND g_msgWnd = nullptr;
@@ -42,6 +44,22 @@ static EventRegistrationToken g_msgToken;
 static ApiDispatcher g_dispatcher = nullptr;
 static std::atomic<int> g_sessionId{ 1 };
 static std::atomic<bool> g_ready{ false };
+
+/* ---------------- 启动配置 ----------------
+   默认：允许右键、允许开发者工具、允许缩放、显示状态栏、允许脚本弹窗
+   -1 表示"不改动 WebView2 默认值"，0/1 表示显式关闭/开启 */
+struct BridgeConfig {
+    int contextMenu = -1;
+    int devTools = -1;
+    int acceleratorKeys = -1;
+    int zoom = -1;
+    int statusBar = -1;
+    int scriptDialogs = -1;
+    std::wstring userAgent;
+};
+static BridgeConfig g_config;
+static std::mutex g_configMutex;
+static void ApplyConfigToWebView();   /* 前置声明：MsgWndProc 会用到 */
 
 struct ApiTask {
     int sessionId, contextId;
@@ -128,6 +146,14 @@ static int JsonGetInt(const std::string& json, const char* key) {
     size_t p = FindKey(json, key);
     return p == std::string::npos ? 0 : std::atoi(json.c_str() + p);
 }
+/* 支持 true/false 与 1/0 两种写法 */
+static int JsonGetBool(const std::string& json, const char* key, int def) {
+    size_t p = FindKey(json, key);
+    if (p == std::string::npos) return def;
+    if (json.compare(p, 4, "true") == 0) return 1;
+    if (json.compare(p, 5, "false") == 0) return 0;
+    return std::atoi(json.c_str() + p) ? 1 : 0;
+}
 static std::string JsonEscape(const std::string& s) {
     std::string out;
     for (char c : s) {
@@ -170,6 +196,10 @@ static void HandleWebMessage(const std::string& json) {
 
 /* ---------------- 隐藏消息窗口：保证 UI 线程执行 ---------------- */
 static LRESULT CALLBACK MsgWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_APP_APPLY_CONFIG) {
+        ApplyConfigToWebView();
+        return 0;
+    }
     if (m == WM_APP_API_DISPATCH) {
         ApiTask t;
         {
@@ -248,6 +278,73 @@ public:
     }
 };
 
+/* 右键菜单拦截：把 Handled 设为 TRUE 即可阻止默认菜单弹出 */
+class ContextMenuRequestedHandler : public ICoreWebView2ContextMenuRequestedEventHandler {
+    LONG ref_;
+public:
+    ContextMenuRequestedHandler() : ref_(1) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2ContextMenuRequestedEventHandler) {
+            *ppv = static_cast<ICoreWebView2ContextMenuRequestedEventHandler*>(this);
+            AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2ContextMenuRequestedEventArgs* args) override {
+        args->put_Handled(TRUE);
+        return S_OK;
+    }
+};
+static EventRegistrationToken g_ctxMenuToken;
+static bool g_ctxMenuHooked = false;
+
+/* 把当前配置应用到 WebView2（在 UI 线程调用）。
+   Settings 基础接口管 devTools/statusBar/scriptDialogs；
+   Settings2 管 zoom/userAgent；Settings3 管右键菜单/浏览器快捷键。 */
+static void ApplyConfigToWebView() {
+    if (!g_webview) return;
+    ICoreWebView2Settings* settings = nullptr;
+    if (FAILED(g_webview->get_Settings(&settings)) || !settings) return;
+
+    BridgeConfig cfg;
+    { std::lock_guard<std::mutex> lock(g_configMutex); cfg = g_config; }
+
+    if (cfg.devTools >= 0)       settings->put_AreDevToolsEnabled(cfg.devTools ? TRUE : FALSE);
+    if (cfg.statusBar >= 0)      settings->put_IsStatusBarEnabled(cfg.statusBar ? TRUE : FALSE);
+    if (cfg.scriptDialogs >= 0)  settings->put_AreDefaultScriptDialogsEnabled(cfg.scriptDialogs ? TRUE : FALSE);
+
+    ICoreWebView2Settings2* s2 = nullptr;
+    if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings2, (void**)&s2)) && s2) {
+        if (cfg.zoom >= 0) s2->put_IsZoomEnabled(cfg.zoom ? TRUE : FALSE);
+        if (!cfg.userAgent.empty()) s2->put_UserAgent(cfg.userAgent.c_str());
+        s2->Release();
+    }
+    ICoreWebView2Settings3* s3 = nullptr;
+    if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings3, (void**)&s3)) && s3) {
+        if (cfg.contextMenu >= 0)     s3->put_AreDefaultContextMenusEnabled(cfg.contextMenu ? TRUE : FALSE);
+        if (cfg.acceleratorKeys >= 0) s3->put_AreBrowserAcceleratorKeysEnabled(cfg.acceleratorKeys ? TRUE : FALSE);
+        s3->Release();
+    }
+    settings->Release();
+
+    /* 右键：关时挂拦截事件（连 JS 自定义菜单一起挡），开时移除 */
+    bool wantHook = (cfg.contextMenu == 0);
+    if (wantHook && !g_ctxMenuHooked) {
+        ContextMenuRequestedHandler* h = new ContextMenuRequestedHandler();
+        if (SUCCEEDED(g_webview->add_ContextMenuRequested(h, &g_ctxMenuToken))) g_ctxMenuHooked = true;
+        h->Release();
+    } else if (!wantHook && g_ctxMenuHooked) {
+        g_webview->remove_ContextMenuRequested(g_ctxMenuToken);
+        g_ctxMenuHooked = false;
+    }
+}
+
 class ControllerCompletedHandler : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
     LONG ref_;
 public:
@@ -277,6 +374,7 @@ public:
             RECT rc = {};
             GetClientRect(g_hostWnd, &rc);
             g_controller->put_Bounds(rc);
+            ApplyConfigToWebView();
             g_webview->Navigate(g_startUrl.c_str());
             g_ready = true;
         }
@@ -366,6 +464,43 @@ BRIDGE_API void BRIDGE_CALL SW_Resize(int x, int y, int width, int height) {
 
 BRIDGE_API int BRIDGE_CALL SW_IsReady() {
     return g_ready.load() ? 1 : 0;
+}
+
+/* 单项配置：name 为 ASCII 选项名（不区分大小写），value 0/1 */
+BRIDGE_API void BRIDGE_CALL SW_SetOption(const char* nameGbk, int value) {
+    if (!nameGbk) return;
+    std::string name = GbkToUtf8(nameGbk);
+    for (auto& c : name) if (c >= 'A' && c <= 'Z') c += 32;
+    int v = value ? 1 : 0;
+    {
+        std::lock_guard<std::mutex> lock(g_configMutex);
+        if (name == "contextmenu")     g_config.contextMenu = v;
+        else if (name == "devtools")   g_config.devTools = v;
+        else if (name == "acceleratorkeys") g_config.acceleratorKeys = v;
+        else if (name == "zoom")       g_config.zoom = v;
+        else if (name == "statusbar")  g_config.statusBar = v;
+        else if (name == "scriptdialogs") g_config.scriptDialogs = v;
+        else return;
+    }
+    if (g_ready && g_msgWnd) PostMessage(g_msgWnd, WM_APP_APPLY_CONFIG, 0, 0);
+}
+
+/* 批量配置：JSON 文本（GBK），字段同 SW_SetOption，另可含 userAgent */
+BRIDGE_API void BRIDGE_CALL SW_SetConfig(const char* configJsonGbk) {
+    if (!configJsonGbk) return;
+    std::string json = GbkToUtf8(configJsonGbk);
+    {
+        std::lock_guard<std::mutex> lock(g_configMutex);
+        g_config.contextMenu     = JsonGetBool(json, "contextMenu",     g_config.contextMenu);
+        g_config.devTools        = JsonGetBool(json, "devTools",        g_config.devTools);
+        g_config.acceleratorKeys = JsonGetBool(json, "acceleratorKeys", g_config.acceleratorKeys);
+        g_config.zoom            = JsonGetBool(json, "zoom",            g_config.zoom);
+        g_config.statusBar       = JsonGetBool(json, "statusBar",       g_config.statusBar);
+        g_config.scriptDialogs   = JsonGetBool(json, "scriptDialogs",   g_config.scriptDialogs);
+        std::string ua = JsonGetString(json, "userAgent");
+        if (!ua.empty()) g_config.userAgent = Utf8ToWide(ua);
+    }
+    if (g_ready && g_msgWnd) PostMessage(g_msgWnd, WM_APP_APPLY_CONFIG, 0, 0);
 }
 
 BRIDGE_API void BRIDGE_CALL SW_Shutdown() {
