@@ -379,14 +379,32 @@ static LPWSTR AllocComString(const std::wstring& s) {
     return p;
 }
 
+/* COM 调用日志：记录 Loader 到底调用了哪些方法，便于定位 E_INVALIDARG */
+static std::wstring g_diagDir;
+static void ComLog(const wchar_t* msg) {
+    if (g_diagDir.empty()) return;
+    std::wstring p = g_diagDir + L"\\sw_com_log.txt";
+    FILE* f = _wfopen(p.c_str(), L"a");
+    if (f) { fwprintf(f, L"%s\n", msg); fclose(f); }
+}
+
 class EnvOptions : public ICoreWebView2EnvironmentOptions {
     LONG ref_;
+    std::wstring args_;        /* 真正存储，put/get 一致 */
+    std::wstring language_;
+    std::wstring version_;
 public:
-    EnvOptions() : ref_(1) {}
+    EnvOptions() : ref_(1) {
+        std::lock_guard<std::mutex> lock(g_browserArgsMutex);
+        args_ = g_browserArgs;
+        ComLog(L"EnvOptions constructed with args");
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2EnvironmentOptions) {
-            *ppv = static_cast<ICoreWebView2EnvironmentOptions*>(this);
-            AddRef(); return S_OK;
+        if (riid == IID_IUnknown) {
+            *ppv = static_cast<IUnknown*>(this); AddRef(); return S_OK;
+        }
+        if (riid == IID_ICoreWebView2EnvironmentOptions) {
+            *ppv = static_cast<ICoreWebView2EnvironmentOptions*>(this); AddRef(); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
     }
@@ -396,27 +414,35 @@ public:
         if (r == 0) delete this;
         return r;
     }
-    /* 关键：把累积的参数返回给 Loader */
     HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR* value) override {
+        ComLog(L"get_AdditionalBrowserArguments");
         if (!value) return E_POINTER;
-        std::wstring args;
-        { std::lock_guard<std::mutex> lock(g_browserArgsMutex); args = g_browserArgs; }
-        *value = AllocComString(args);   /* 空串也返回有效指针 */
+        *value = AllocComString(args_);
         return *value ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR value) override {
+        ComLog(value ? L"put_AdditionalBrowserArguments" : L"put_AdditionalBrowserArguments(NULL)");
+        args_ = value ? value : L"";   /* 真正存储，保证 put/get 一致 */
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* value) override {
+        ComLog(L"get_Language");
         if (!value) return E_POINTER;
-        *value = AllocComString(L"");    /* 空串，不是 nullptr */
+        *value = AllocComString(language_);
         return *value ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR value) override {
+        language_ = value ? value : L""; return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR* value) override {
+        ComLog(L"get_TargetCompatibleBrowserVersion");
         if (!value) return E_POINTER;
-        *value = AllocComString(L"");    /* 空串，不是 nullptr */
+        *value = AllocComString(version_);
         return *value ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR value) override {
+        version_ = value ? value : L""; return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* allow) override {
         if (!allow) return E_POINTER;
         *allow = FALSE; return S_OK;
@@ -460,6 +486,12 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
     std::wstring udf = Utf8ToWide(GbkToUtf8(userDataDirGbk ? userDataDirGbk : ""));
     g_startUrl = Utf8ToWide(GbkToUtf8(startUrlGbk ? startUrlGbk : ""));
     if (!udf.empty()) CreateDirectoryW(udf.c_str(), nullptr);
+    g_diagDir = udf;
+    if (!udf.empty()) {
+        std::wstring logp = udf + L"\\sw_com_log.txt";
+        FILE* f = _wfopen(logp.c_str(), L"w");   /* 清空旧日志 */
+        if (f) fclose(f);
+    }
     if (!CreateMsgWindow()) return 0;
 
     /* 环境级参数（调试端口/代理/自定义参数）必须在创建环境时传入。
@@ -489,6 +521,7 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, udf.empty() ? nullptr : udf.c_str(), options, handler);
     handler->Release();
+    HRESULT optionsHr = hr;   /* 记录 options 方式的结果 */
 
     if (FAILED(hr)) {
         /* 回退：不传 options，仅靠环境变量（旧方式，兼容性最好） */
@@ -498,13 +531,13 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
         handler->Release();
     }
 
-    /* 诊断：记录最终结果 */
+    /* 诊断：记录 options 结果与最终结果 */
     if (!udf.empty()) {
         std::wstring diag = udf + L"\\sw_init_error.txt";
         FILE* f = _wfopen(diag.c_str(), L"w");
         if (f) {
-            fwprintf(f, L"HRESULT=0x%08X FALLBACK=%s\n", (unsigned)hr,
-                     SUCCEEDED(hr) ? "used" : "failed");
+            fwprintf(f, L"OPTIONS_HR=0x%08X FINAL_HR=0x%08X\n",
+                     (unsigned)optionsHr, (unsigned)hr);
             fclose(f);
         }
     }
