@@ -43,6 +43,16 @@ static ICoreWebView2Controller* g_controller = nullptr;
 static ICoreWebView2* g_webview = nullptr;
 static EventRegistrationToken g_msgToken;
 static ApiDispatcher g_dispatcher = nullptr;
+static std::wstring g_diagDir;          /* 诊断日志目录（SW_Init 里设置） */
+
+/* API 分发诊断日志：把前端报文解析出的字段落到 sw_api_log.txt，
+   出问题时可据此判断是解析错、还是易语言侧接收错。内容为 UTF-8。 */
+static void ApiLog(const std::string& line) {
+    if (g_diagDir.empty()) return;
+    std::wstring p = g_diagDir + L"\\sw_api_log.txt";
+    FILE* f = _wfopen(p.c_str(), L"ab");
+    if (f) { fwrite(line.data(), 1, line.size(), f); fputc('\n', f); fclose(f); }
+}
 static std::atomic<int> g_sessionId{ 1 };
 static std::atomic<bool> g_ready{ false };
 
@@ -122,6 +132,40 @@ static std::string Utf8ToGbk(const std::string& s) {
 static void SkipWs(const std::string& s, size_t& p) {
     while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) ++p;
 }
+/* 把 Unicode 码点按 UTF-8 追加到字符串（用于解码 JSON 的 \uXXXX 转义） */
+static void AppendUtf8(std::string& out, unsigned int cp) {
+    if (cp < 0x80) {
+        out += (char)cp;
+    } else if (cp < 0x800) {
+        out += (char)(0xC0 | (cp >> 6));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += (char)(0xE0 | (cp >> 12));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else {
+        out += (char)(0xF0 | (cp >> 18));
+        out += (char)(0x80 | ((cp >> 12) & 0x3F));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    }
+}
+/* 读 4 位十六进制；成功返回 true 并前移 p */
+static bool ReadHex4(const std::string& s, size_t& p, unsigned int& val) {
+    if (p + 4 > s.size()) return false;
+    unsigned int v = 0;
+    for (int i = 0; i < 4; ++i) {
+        char h = s[p + i];
+        v <<= 4;
+        if (h >= '0' && h <= '9') v |= (unsigned int)(h - '0');
+        else if (h >= 'a' && h <= 'f') v |= (unsigned int)(h - 'a' + 10);
+        else if (h >= 'A' && h <= 'F') v |= (unsigned int)(h - 'A' + 10);
+        else return false;
+    }
+    p += 4;
+    val = v;
+    return true;
+}
 static std::string JsonReadString(const std::string& s, size_t& p) {
     std::string out;
     if (p >= s.size() || s[p] != '"') return out;
@@ -134,22 +178,59 @@ static std::string JsonReadString(const std::string& s, size_t& p) {
             if (e == 'n') out += '\n';
             else if (e == 'r') out += '\r';
             else if (e == 't') out += '\t';
+            else if (e == 'b') out += '\b';
+            else if (e == 'f') out += '\f';
             else if (e == 'u') {
-                if (p + 4 <= s.size()) { p += 4; out += '?'; }
+                unsigned int cp = 0;
+                if (!ReadHex4(s, p, cp)) { out += '?'; continue; }
+                /* 代理对：\uD8xx\uDCxx -> 一个完整码点 */
+                if (cp >= 0xD800 && cp <= 0xDBFF && p + 1 < s.size() && s[p] == '\\' && s[p + 1] == 'u') {
+                    size_t save = p;
+                    p += 2;
+                    unsigned int lo = 0;
+                    if (ReadHex4(s, p, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    } else {
+                        p = save;   /* 不是合法低位，回退 */
+                    }
+                }
+                AppendUtf8(out, cp);
             } else out += e;
         } else out += c;
     }
     return out;
 }
+/* 查找对象键并返回其值的起始位置。
+   关键：必须确认命中的是“键”而不是字符串值。
+   例如 {"type":"api","api":"ping"} 里首个 "api" 是 type 的值，
+   若不加校验就会把 apiName 解析成空串。 */
 static size_t FindKey(const std::string& json, const char* key) {
-    std::string needle = std::string("\"") + key + "\"";
-    size_t p = json.find(needle);
-    if (p == std::string::npos) return std::string::npos;
-    p += needle.size();
-    SkipWs(json, p);
-    if (p < json.size() && json[p] == ':') ++p;
-    SkipWs(json, p);
-    return p;
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t from = 0;
+    while (true) {
+        size_t p = json.find(needle, from);
+        if (p == std::string::npos) return std::string::npos;
+        from = p + 1;
+
+        /* 1) 向左跳过空白，前缀必须是 '{' 或 ','，否则是值不是键 */
+        bool isKeyPos = false;
+        size_t q = p;
+        while (q > 0) {
+            char prev = json[q - 1];
+            if (prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n') { --q; continue; }
+            isKeyPos = (prev == '{' || prev == ',');
+            break;
+        }
+        if (!isKeyPos) continue;
+
+        /* 2) 向右跳过空白，必须紧跟 ':' */
+        size_t r = p + needle.size();
+        SkipWs(json, r);
+        if (r >= json.size() || json[r] != ':') continue;
+        ++r;
+        SkipWs(json, r);
+        return r;
+    }
 }
 static std::string JsonGetString(const std::string& json, const char* key) {
     size_t p = FindKey(json, key);
@@ -194,6 +275,9 @@ static void HandleWebMessage(const std::string& json) {
         t.apiName = JsonGetString(json, "api");
         t.paramsJson = JsonGetString(json, "params");
         t.callbackName = JsonGetString(json, "callback");
+        ApiLog("e2h api callId=" + std::to_string(t.contextId) +
+               " name=[" + t.apiName + "] callback=[" + t.callbackName +
+               "] params=[" + t.paramsJson + "]");
         {
             std::lock_guard<std::mutex> lock(g_apiMutex);
             g_apiQueue.push_back(std::move(t));
@@ -383,7 +467,6 @@ static LPWSTR AllocComString(const std::wstring& s) {
 }
 
 /* COM 调用日志：记录 Loader 到底调用了哪些方法，便于定位 E_INVALIDARG */
-static std::wstring g_diagDir;
 static void ComLog(const wchar_t* msg) {
     if (g_diagDir.empty()) return;
     std::wstring p = g_diagDir + L"\\sw_com_log.txt";
@@ -497,6 +580,9 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
         std::wstring logp = udf + L"\\sw_com_log.txt";
         FILE* f = _wfopen(logp.c_str(), L"w");   /* 清空旧日志 */
         if (f) fclose(f);
+        std::wstring aplog = udf + L"\\sw_api_log.txt";
+        FILE* f2 = _wfopen(aplog.c_str(), L"w"); /* 清空旧 API 日志 */
+        if (f2) fclose(f2);
     }
     if (!CreateMsgWindow()) return 0;
 
