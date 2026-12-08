@@ -471,18 +471,40 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
             SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", g_browserArgs.c_str());
     }
 
+    /* 诊断：把实际传给 WebView2 的参数写进文件，方便排查 */
+    {
+        std::wstring diag = udf + L"\\sw_init_args.txt";
+        FILE* f = _wfopen(diag.c_str(), L"w");
+        if (f) {
+            std::lock_guard<std::mutex> lock(g_browserArgsMutex);
+            fwprintf(f, L"ARGS=[%s]\n", g_browserArgs.c_str());
+            fclose(f);
+        }
+    }
+
+    /* 用自定义 options 显式传参。若失败（某些 WebView2 版本对 options 苛刻），
+       自动回退到 nullptr options + 环境变量，保证程序一定能初始化成功。 */
     EnvOptions* options = new EnvOptions();   /* 故意不 Release：Loader 会长期持有 */
     EnvCompletedHandler* handler = new EnvCompletedHandler();
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, udf.empty() ? nullptr : udf.c_str(), options, handler);
     handler->Release();
 
-    /* 诊断：初始化失败时把 HRESULT 写到缓存目录，下次可读出确切原因 */
-    if (FAILED(hr) && !udf.empty()) {
+    if (FAILED(hr)) {
+        /* 回退：不传 options，仅靠环境变量（旧方式，兼容性最好） */
+        handler = new EnvCompletedHandler();
+        hr = CreateCoreWebView2EnvironmentWithOptions(
+            nullptr, udf.empty() ? nullptr : udf.c_str(), nullptr, handler);
+        handler->Release();
+    }
+
+    /* 诊断：记录最终结果 */
+    if (!udf.empty()) {
         std::wstring diag = udf + L"\\sw_init_error.txt";
         FILE* f = _wfopen(diag.c_str(), L"w");
         if (f) {
-            fwprintf(f, L"HRESULT=0x%08X\n", (unsigned)hr);
+            fwprintf(f, L"HRESULT=0x%08X FALLBACK=%s\n", (unsigned)hr,
+                     SUCCEEDED(hr) ? "used" : "failed");
             fclose(f);
         }
     }
