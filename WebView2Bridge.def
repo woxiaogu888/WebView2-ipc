@@ -11,3 +11,6 @@ EXPORTS
     SW_Shutdown       = _SW_Shutdown@0        @8
     SW_SetOption      = _SW_SetOption@8       @9
     SW_SetConfig      = _SW_SetConfig@4       @10
+    SW_SetDebugPort   = _SW_SetDebugPort@4    @11
+    SW_SetProxy       = _SW_SetProxy@4        @12
+    SW_SetBrowserArgs = _SW_SetBrowserArgs@4  @13
