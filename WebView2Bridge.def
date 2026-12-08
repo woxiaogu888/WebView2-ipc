@@ -14,3 +14,5 @@ EXPORTS
     SW_SetDebugPort   = _SW_SetDebugPort@4    @11
     SW_SetProxy       = _SW_SetProxy@4        @12
     SW_SetBrowserArgs = _SW_SetBrowserArgs@4  @13
+    SW_GetVersion     = _SW_GetVersion@0      @14
+    SW_SetChunkSize   = _SW_SetChunkSize@4    @15
