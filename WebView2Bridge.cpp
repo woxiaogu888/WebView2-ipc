@@ -278,35 +278,11 @@ public:
     }
 };
 
-/* 右键菜单拦截：把 Handled 设为 TRUE 即可阻止默认菜单弹出 */
-class ContextMenuRequestedHandler : public ICoreWebView2ContextMenuRequestedEventHandler {
-    LONG ref_;
-public:
-    ContextMenuRequestedHandler() : ref_(1) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2ContextMenuRequestedEventHandler) {
-            *ppv = static_cast<ICoreWebView2ContextMenuRequestedEventHandler*>(this);
-            AddRef(); return S_OK;
-        }
-        *ppv = nullptr; return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        ULONG r = InterlockedDecrement(&ref_);
-        if (r == 0) delete this;
-        return r;
-    }
-    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2ContextMenuRequestedEventArgs* args) override {
-        args->put_Handled(TRUE);
-        return S_OK;
-    }
-};
-static EventRegistrationToken g_ctxMenuToken;
-static bool g_ctxMenuHooked = false;
-
 /* 把当前配置应用到 WebView2（在 UI 线程调用）。
-   Settings 基础接口管 devTools/statusBar/scriptDialogs；
-   Settings2 管 zoom/userAgent；Settings3 管右键菜单/浏览器快捷键。 */
+   接口归属（按 NuGet WebView2.h）：
+     ICoreWebView2Settings   : devTools/statusBar/scriptDialogs/contextMenus/zoomControl
+     ICoreWebView2Settings2  : userAgent
+     ICoreWebView2Settings3  : browserAcceleratorKeys                                   */
 static void ApplyConfigToWebView() {
     if (!g_webview) return;
     ICoreWebView2Settings* settings = nullptr;
@@ -315,34 +291,30 @@ static void ApplyConfigToWebView() {
     BridgeConfig cfg;
     { std::lock_guard<std::mutex> lock(g_configMutex); cfg = g_config; }
 
+    /* 基础设置接口：绝大多数开关都在这里 */
     if (cfg.devTools >= 0)       settings->put_AreDevToolsEnabled(cfg.devTools ? TRUE : FALSE);
     if (cfg.statusBar >= 0)      settings->put_IsStatusBarEnabled(cfg.statusBar ? TRUE : FALSE);
     if (cfg.scriptDialogs >= 0)  settings->put_AreDefaultScriptDialogsEnabled(cfg.scriptDialogs ? TRUE : FALSE);
+    if (cfg.contextMenu >= 0)    settings->put_AreDefaultContextMenusEnabled(cfg.contextMenu ? TRUE : FALSE);
+    if (cfg.zoom >= 0)           settings->put_IsZoomControlEnabled(cfg.zoom ? TRUE : FALSE);
 
-    ICoreWebView2Settings2* s2 = nullptr;
-    if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings2, (void**)&s2)) && s2) {
-        if (cfg.zoom >= 0) s2->put_IsZoomEnabled(cfg.zoom ? TRUE : FALSE);
-        if (!cfg.userAgent.empty()) s2->put_UserAgent(cfg.userAgent.c_str());
-        s2->Release();
+    /* 自定义 UA 在 Settings2 */
+    if (!cfg.userAgent.empty()) {
+        ICoreWebView2Settings2* s2 = nullptr;
+        if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings2, (void**)&s2)) && s2) {
+            s2->put_UserAgent(cfg.userAgent.c_str());
+            s2->Release();
+        }
     }
-    ICoreWebView2Settings3* s3 = nullptr;
-    if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings3, (void**)&s3)) && s3) {
-        if (cfg.contextMenu >= 0)     s3->put_AreDefaultContextMenusEnabled(cfg.contextMenu ? TRUE : FALSE);
-        if (cfg.acceleratorKeys >= 0) s3->put_AreBrowserAcceleratorKeysEnabled(cfg.acceleratorKeys ? TRUE : FALSE);
-        s3->Release();
+    /* 浏览器快捷键在 Settings3 */
+    if (cfg.acceleratorKeys >= 0) {
+        ICoreWebView2Settings3* s3 = nullptr;
+        if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings3, (void**)&s3)) && s3) {
+            s3->put_AreBrowserAcceleratorKeysEnabled(cfg.acceleratorKeys ? TRUE : FALSE);
+            s3->Release();
+        }
     }
     settings->Release();
-
-    /* 右键：关时挂拦截事件（连 JS 自定义菜单一起挡），开时移除 */
-    bool wantHook = (cfg.contextMenu == 0);
-    if (wantHook && !g_ctxMenuHooked) {
-        ContextMenuRequestedHandler* h = new ContextMenuRequestedHandler();
-        if (SUCCEEDED(g_webview->add_ContextMenuRequested(h, &g_ctxMenuToken))) g_ctxMenuHooked = true;
-        h->Release();
-    } else if (!wantHook && g_ctxMenuHooked) {
-        g_webview->remove_ContextMenuRequested(g_ctxMenuToken);
-        g_ctxMenuHooked = false;
-    }
 }
 
 class ControllerCompletedHandler : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
