@@ -22,8 +22,11 @@
 #include <WebView2.h>
 #include <string>
 #include <deque>
+#include <vector>
+#include <map>
 #include <mutex>
 #include <atomic>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -34,6 +37,16 @@
 #define WM_APP_API_DISPATCH    (WM_APP + 1)
 #define WM_APP_FLUSH_CALLBACK  (WM_APP + 2)
 #define WM_APP_APPLY_CONFIG    (WM_APP + 3)
+#define WM_APP_RUN_UI          (WM_APP + 4)
+
+/* 版本号：主*10000 + 次*100 + 修，易语言侧可用 SW_GetVersion() 确认加载的是哪一版 */
+#define BRIDGE_VERSION 400
+
+/* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
+   JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
+   0 表示关闭分片（退化为整包发送）。 */
+static std::mutex g_chunkCfgMutex;
+static int g_chunkSize = 128 * 1024;
 
 static HWND g_hostWnd = nullptr;
 static HWND g_msgWnd = nullptr;
@@ -96,6 +109,32 @@ static std::mutex g_apiMutex;
 static std::deque<ApiTask> g_apiQueue;
 static std::mutex g_cbMutex;
 static std::deque<CbTask> g_cbQueue;
+
+/* ---------- 上行分片接收缓冲 ----------
+   前端 params 超过阈值时切成多片，DLL 按 txId 累积，凑齐后
+   还原成一次普通的 ApiTask 派发给易语言 —— 易语言侧完全无感知。 */
+struct ChunkRx {
+    int contextId = 0;
+    std::string api, callback, data;
+    unsigned long long stamp = 0;
+};
+static std::mutex g_chunkMutex;
+static std::map<std::string, ChunkRx> g_chunkRx;
+#define CHUNK_TX_TIMEOUT_MS  60000ULL      /* 单事务最长存活 60 秒 */
+#define CHUNK_TX_MAX_BYTES   (64ULL * 1024 * 1024)   /* 单事务上限 64MB */
+
+/* ---------- UI 线程任务队列：让导航/脚本/resize 可从任意线程调用 ----------
+   调用方只做「入队 + PostMessage」，真正的 COM 调用统一在 UI 线程完成，
+   彻底避免 RPC_E_WRONG_THREAD / 跨线程崩溃。 */
+enum UiCmdKind { UI_EXEC_SCRIPT, UI_NAVIGATE, UI_RESIZE };
+struct UiCmd {
+    UiCmdKind kind = UI_EXEC_SCRIPT;
+    std::wstring text;
+    RECT rc = { 0, 0, 0, 0 };
+};
+static std::mutex g_uiMutex;
+static std::deque<UiCmd> g_uiQueue;
+static DWORD g_uiThreadId = 0;
 
 /* ---------------- 编码转换 ---------------- */
 static std::wstring Utf8ToWide(const std::string& s) {
@@ -264,6 +303,63 @@ static std::string JsonEscape(const std::string& s) {
 }
 
 /* ---------------- 前端消息分发 ---------------- */
+static void DispatchApiTask(ApiTask&& t) {
+    ApiLog("e2h api callId=" + std::to_string(t.contextId) +
+           " name=[" + t.apiName + "] callback=[" + t.callbackName +
+           "] params=[" + t.paramsJson + "] size=" + std::to_string(t.paramsJson.size()));
+    {
+        std::lock_guard<std::mutex> lock(g_apiMutex);
+        g_apiQueue.push_back(std::move(t));
+    }
+    if (g_msgWnd) PostMessage(g_msgWnd, WM_APP_API_DISPATCH, 0, 0);
+}
+
+/* 上行分片：首片带 api/callId/callback，后续片只带 seq/data/more。
+   凑齐（more=false）后还原成一次普通派发。 */
+static void HandleChunkMsg(const std::string& json) {
+    std::string txId = JsonGetString(json, "txId");
+    if (txId.empty()) return;
+    const int seq = JsonGetInt(json, "seq");
+    const int more = JsonGetBool(json, "more", 0);
+    std::string data = JsonGetString(json, "data");
+
+    bool ready = false;
+    ApiTask t;
+    {
+        std::lock_guard<std::mutex> lock(g_chunkMutex);
+        const unsigned long long now = GetTickCount64();
+        /* 清理超时未完成的事务，防止内存泄漏 */
+        for (auto it = g_chunkRx.begin(); it != g_chunkRx.end();) {
+            if (now - it->second.stamp > CHUNK_TX_TIMEOUT_MS) it = g_chunkRx.erase(it);
+            else ++it;
+        }
+        ChunkRx& rx = g_chunkRx[txId];
+        if (seq == 0) {
+            rx = ChunkRx();
+            rx.contextId = JsonGetInt(json, "callId");
+            rx.api = JsonGetString(json, "api");
+            rx.callback = JsonGetString(json, "callback");
+        }
+        rx.stamp = now;
+        if ((unsigned long long)rx.data.size() + data.size() > CHUNK_TX_MAX_BYTES) {
+            ApiLog("chunk txId=" + txId + " EXCEED LIMIT, dropped");
+            g_chunkRx.erase(txId);
+            return;
+        }
+        rx.data += data;
+        if (!more) {
+            t.sessionId = g_sessionId.load();
+            t.contextId = rx.contextId;
+            t.apiName = rx.api;
+            t.callbackName = rx.callback;
+            t.paramsJson = std::move(rx.data);
+            g_chunkRx.erase(txId);
+            ready = true;
+        }
+    }
+    if (ready) DispatchApiTask(std::move(t));
+}
+
 static void HandleWebMessage(const std::string& json) {
     if (JsonGetString(json, "dir") != "e2h") return;
     std::string type = JsonGetString(json, "type");
@@ -275,14 +371,9 @@ static void HandleWebMessage(const std::string& json) {
         t.apiName = JsonGetString(json, "api");
         t.paramsJson = JsonGetString(json, "params");
         t.callbackName = JsonGetString(json, "callback");
-        ApiLog("e2h api callId=" + std::to_string(t.contextId) +
-               " name=[" + t.apiName + "] callback=[" + t.callbackName +
-               "] params=[" + t.paramsJson + "]");
-        {
-            std::lock_guard<std::mutex> lock(g_apiMutex);
-            g_apiQueue.push_back(std::move(t));
-        }
-        if (g_msgWnd) PostMessage(g_msgWnd, WM_APP_API_DISPATCH, 0, 0);
+        DispatchApiTask(std::move(t));
+    } else if (type == "chunk") {
+        HandleChunkMsg(json);
     } else if (type == "window") {
         std::string action = JsonGetString(json, "action");
         if (action == "close") SendMessage(g_hostWnd, WM_CLOSE, 0, 0);
@@ -291,10 +382,73 @@ static void HandleWebMessage(const std::string& json) {
     }
 }
 
+/* ---------------- 下行分片：把大结果切开发给前端 ----------------
+   result 超过阈值时按 UTF-8 字符边界切片（绝不切断多字节字符），
+   每片带 seq/total/part，前端 bridge.js 自动拼装后一次性 resolve。
+   小结果保持原来的单条格式，旧页面无感知。 */
+static void PostCallbackToWebView(const CbTask& t) {
+    if (!g_webview) return;
+
+    size_t chunk = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_chunkCfgMutex);
+        chunk = g_chunkSize > 0 ? (size_t)g_chunkSize : 0;
+    }
+
+    /* 未开启分片 或 结果本身不大：走原格式 */
+    if (chunk == 0 || t.resultJson.size() <= chunk) {
+        std::string json = "{\"dir\":\"h2e\",\"type\":\"callback\",\"callId\":"
+            + std::to_string(t.contextId)
+            + ",\"callback\":\"" + JsonEscape(t.callbackName)
+            + "\",\"result\":\"" + JsonEscape(t.resultJson) + "\"}";
+        g_webview->PostWebMessageAsJson(Utf8ToWide(json).c_str());
+        return;
+    }
+
+    /* 切片，结束位置回退到 UTF-8 字符起始字节 */
+    std::vector<std::string> parts;
+    const std::string& r = t.resultJson;
+    size_t p = 0;
+    while (p < r.size()) {
+        size_t n = (std::min)(chunk, r.size() - p);
+        while (n > 0 && (p + n) < r.size() && ((unsigned char)r[p + n] & 0xC0) == 0x80) --n;
+        if (n == 0) n = 1;   /* 极端保护，避免死循环 */
+        parts.push_back(r.substr(p, n));
+        p += n;
+    }
+    const std::string total = std::to_string(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+        std::string json = "{\"dir\":\"h2e\",\"type\":\"callback\",\"callId\":"
+            + std::to_string(t.contextId)
+            + ",\"callback\":\"" + JsonEscape(t.callbackName) + "\""
+            + ",\"seq\":" + std::to_string(i)
+            + ",\"total\":" + total
+            + ",\"part\":\"" + JsonEscape(parts[i]) + "\"}";
+        g_webview->PostWebMessageAsJson(Utf8ToWide(json).c_str());
+    }
+}
+
 /* ---------------- 隐藏消息窗口：保证 UI 线程执行 ---------------- */
 static LRESULT CALLBACK MsgWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_APP_APPLY_CONFIG) {
         ApplyConfigToWebView();
+        return 0;
+    }
+    if (m == WM_APP_RUN_UI) {
+        std::deque<UiCmd> batch;
+        {
+            std::lock_guard<std::mutex> lock(g_uiMutex);
+            batch.swap(g_uiQueue);
+        }
+        for (const auto& c : batch) {
+            if (c.kind == UI_EXEC_SCRIPT) {
+                if (g_webview) g_webview->ExecuteScript(c.text.c_str(), nullptr);
+            } else if (c.kind == UI_NAVIGATE) {
+                if (g_webview) g_webview->Navigate(c.text.c_str());
+            } else {
+                if (g_controller) g_controller->put_Bounds(c.rc);
+            }
+        }
         return 0;
     }
     if (m == WM_APP_API_DISPATCH) {
@@ -319,16 +473,7 @@ static LRESULT CALLBACK MsgWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::lock_guard<std::mutex> lock(g_cbMutex);
             batch.swap(g_cbQueue);
         }
-        if (g_webview) {
-            for (const auto& t : batch) {
-                std::string json = "{\"dir\":\"h2e\",\"type\":\"callback\",\"callId\":"
-                    + std::to_string(t.contextId)
-                    + ",\"callback\":\"" + JsonEscape(t.callbackName)
-                    + "\",\"result\":\"" + JsonEscape(t.resultJson) + "\"}";
-                std::wstring wide = Utf8ToWide(json);
-                g_webview->PostWebMessageAsJson(wide.c_str());
-            }
-        }
+        for (const auto& t : batch) PostCallbackToWebView(t);
         return 0;
     }
     return DefWindowProc(h, m, w, l);
@@ -572,6 +717,7 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
     if (!hostWnd || !IsWindow(hostWnd)) return 0;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     g_hostWnd = hostWnd;
+    g_uiThreadId = GetCurrentThreadId();   /* SW_Init 必须在宿主 UI 线程调用 */
     std::wstring udf = Utf8ToWide(GbkToUtf8(userDataDirGbk ? userDataDirGbk : ""));
     g_startUrl = Utf8ToWide(GbkToUtf8(startUrlGbk ? startUrlGbk : ""));
     if (!udf.empty()) CreateDirectoryW(udf.c_str(), nullptr);
@@ -654,25 +800,52 @@ BRIDGE_API void BRIDGE_CALL SW_Callback(int sessionId, int contextId, const char
     if (g_msgWnd) PostMessage(g_msgWnd, WM_APP_FLUSH_CALLBACK, 0, 0);
 }
 
+/* 把 UI 操作入队并投递到 UI 线程执行（任意线程可安全调用） */
+static void PostUiCmd(UiCmd&& c) {
+    {
+        std::lock_guard<std::mutex> lock(g_uiMutex);
+        g_uiQueue.push_back(std::move(c));
+    }
+    if (g_msgWnd) PostMessage(g_msgWnd, WM_APP_RUN_UI, 0, 0);
+}
+
 BRIDGE_API void BRIDGE_CALL SW_ExecuteScript(const char* scriptGbk) {
-    if (!g_webview || !scriptGbk) return;
-    std::wstring script = Utf8ToWide(GbkToUtf8(scriptGbk));
-    g_webview->ExecuteScript(script.c_str(), nullptr);
+    if (!scriptGbk) return;
+    UiCmd c;
+    c.kind = UI_EXEC_SCRIPT;
+    c.text = Utf8ToWide(GbkToUtf8(scriptGbk));
+    PostUiCmd(std::move(c));
 }
 
 BRIDGE_API void BRIDGE_CALL SW_Navigate(const char* urlGbk) {
-    if (!g_webview || !urlGbk) return;
-    g_webview->Navigate(Utf8ToWide(GbkToUtf8(urlGbk)).c_str());
+    if (!urlGbk) return;
+    UiCmd c;
+    c.kind = UI_NAVIGATE;
+    c.text = Utf8ToWide(GbkToUtf8(urlGbk));
+    PostUiCmd(std::move(c));
 }
 
 BRIDGE_API void BRIDGE_CALL SW_Resize(int x, int y, int width, int height) {
-    if (!g_controller) return;
-    RECT rc = { x, y, x + width, y + height };
-    g_controller->put_Bounds(rc);
+    UiCmd c;
+    c.kind = UI_RESIZE;
+    c.rc.left = x; c.rc.top = y; c.rc.right = x + width; c.rc.bottom = y + height;
+    PostUiCmd(std::move(c));
 }
 
 BRIDGE_API int BRIDGE_CALL SW_IsReady() {
     return g_ready.load() ? 1 : 0;
+}
+
+/* 返回 DLL 版本号，用于确认加载的是否为最新版（当前 400 = 4.0.0） */
+BRIDGE_API int BRIDGE_CALL SW_GetVersion() {
+    return BRIDGE_VERSION;
+}
+
+/* 设置分片阈值（单位 KB）。默认 128。
+   传 0 关闭分片（整包直发，大消息会明显卡 UI，仅用于排障）。 */
+BRIDGE_API void BRIDGE_CALL SW_SetChunkSize(int kb) {
+    std::lock_guard<std::mutex> lock(g_chunkCfgMutex);
+    g_chunkSize = kb <= 0 ? 0 : kb * 1024;
 }
 
 /* 单项配置：name 为 ASCII 选项名（不区分大小写），value 0/1 */
@@ -736,7 +909,43 @@ BRIDGE_API void BRIDGE_CALL SW_SetBrowserArgs(const char* extraArgsGbk) {
 
 BRIDGE_API void BRIDGE_CALL SW_Shutdown() {
     g_ready = false;
+
+    /* 先停止派发，再等队列消化完，避免释放 COM 对象时还有回调在跑（悬垂崩溃）。
+       若在 UI 线程调用，等待会阻塞派发本身，因此直接丢弃未处理任务。 */
+    const bool onUiThread = (g_uiThreadId != 0 && GetCurrentThreadId() == g_uiThreadId);
+    if (!onUiThread) {
+        for (int i = 0; i < 300; ++i) {          /* 最多等 3 秒 */
+            bool empty;
+            {
+                std::lock_guard<std::mutex> lock(g_apiMutex);
+                empty = g_apiQueue.empty();
+            }
+            if (empty) {
+                std::lock_guard<std::mutex> lock(g_cbMutex);
+                empty = g_cbQueue.empty();
+            }
+            if (empty) break;
+            Sleep(10);
+        }
+    }
     g_dispatcher = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_apiMutex);
+        g_apiQueue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_cbMutex);
+        g_cbQueue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_chunkMutex);
+        g_chunkRx.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_uiMutex);
+        g_uiQueue.clear();
+    }
+
     if (g_webview) { g_webview->Release(); g_webview = nullptr; }
     if (g_controller) { g_controller->Release(); g_controller = nullptr; }
     if (g_env) { g_env->Release(); g_env = nullptr; }
