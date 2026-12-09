@@ -17,3 +17,6 @@ EXPORTS
     SW_GetVersion     = _SW_GetVersion@0      @14
     SW_SetChunkSize   = _SW_SetChunkSize@4    @15
     SW_SetDevMode     = _SW_SetDevMode@4      @16
+    SW_LoadPack       = _SW_LoadPack@4        @17
+    SW_LoadPackFromMemory = _SW_LoadPackFromMemory@8  @18
+    SW_PackReady      = _SW_PackReady@0       @19
