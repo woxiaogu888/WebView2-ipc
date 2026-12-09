@@ -52,8 +52,9 @@
    4.1.0 = 410（内置标题栏：图标/标题/最小化/最大化/关闭/拖拽，网页零改动）
    4.1.1 = 411（窗口圆角：Win11 DWM 合成层圆角 / Win10 RGN 回退 + 标题栏上圆角）
    4.2.0 = 420（图标左边距可配 + 内存字节集图标 + 可选内置地址栏，颜色/高度可自定义）
-   4.2.1 = 421（修复圆角白边：标题栏不再单独裁 RGN + DWM 边框色可配 + 缝隙填充） */
-#define BRIDGE_VERSION 421
+   4.2.1 = 421（修复圆角白边：标题栏不再单独裁 RGN + DWM 边框色可配 + 缝隙填充）
+   4.2.2 = 422（标题栏底部分隔线默认关闭且可配；前端细窄浅色滚动条） */
+#define BRIDGE_VERSION 422
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -91,6 +92,10 @@ struct TitleBarCfg {
     COLORREF hover = RGB(226, 227, 230);
     COLORREF closeHover = RGB(232, 17, 35);
     COLORREF border = RGB(214, 215, 219);
+    /* v4.2.2：标题栏底部分隔线默认关闭（用户反馈"去掉吧"），
+       需要时样式里 showBottomBorder=1 恢复，粗细用 bottomBorderHeight。 */
+    bool showBottomBorder = false;
+    int  bottomBorderHeight = 1;
     std::wstring font = L"Microsoft YaHei UI";
 
     /* v4.2 内置地址栏（默认不显示）：显示当前 URL，可输入回车导航 */
@@ -1123,11 +1128,17 @@ static void TbPaint(HWND h) {
     }
     SelectObject(mem, oldBr);
 
-    /* 底部分隔线 */
-    RECT line = { 0, H - 1, W, H };
-    HBRUSH lb = CreateSolidBrush(g_tbCfg.border);
-    FillRect(mem, &line, lb);
-    DeleteObject(lb);
+    /* v4.2.2 底部分隔线：默认不画。需要时样式里设 showBottomBorder=1，
+       颜色沿用 border，粗细由 bottomBorderHeight 控制（按 DPI 缩放）。 */
+    if (g_tbCfg.showBottomBorder) {
+        int bh = TbScale(g_tbCfg.bottomBorderHeight);
+        if (bh < 1) bh = 1;
+        if (bh > H) bh = H;
+        RECT line = { 0, H - bh, W, H };
+        HBRUSH lb = CreateSolidBrush(g_tbCfg.border);
+        FillRect(mem, &line, lb);
+        DeleteObject(lb);
+    }
 
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBm);
@@ -2271,10 +2282,12 @@ BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* jsonGbk) {
     getIntIf("addressRadius",    0, 40,   g_tbCfg.addressRadius);
     getIntIf("addressFontSize",  8, 32,   g_tbCfg.addressFontSize);
     getIntIf("addressPadLeft",   0, 64,   g_tbCfg.addressPadLeft);
+    getIntIf("bottomBorderHeight", 1, 8, g_tbCfg.bottomBorderHeight);
     g_tbCfg.showMin   = JsonGetBool(j, "showMin",   g_tbCfg.showMin ? 1 : 0) != 0;
     g_tbCfg.showMax   = JsonGetBool(j, "showMax",   g_tbCfg.showMax ? 1 : 0) != 0;
     g_tbCfg.showClose = JsonGetBool(j, "showClose", g_tbCfg.showClose ? 1 : 0) != 0;
     g_tbCfg.showAddress = JsonGetBool(j, "showAddress", g_tbCfg.showAddress ? 1 : 0) != 0;
+    g_tbCfg.showBottomBorder = JsonGetBool(j, "showBottomBorder", g_tbCfg.showBottomBorder ? 1 : 0) != 0;
     std::string c;
     bool colorChanged = false;
     c = JsonGetString(j, "bg");         if (!c.empty()) { g_tbCfg.bg = ParseColor(c, g_tbCfg.bg); colorChanged = true; }

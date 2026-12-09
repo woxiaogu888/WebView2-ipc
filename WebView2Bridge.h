@@ -189,6 +189,13 @@ BRIDGE_API void BRIDGE_CALL SW_SetWindowRadius(int radius);
  */
 BRIDGE_API void BRIDGE_CALL SW_SetBorderColor(const char* colorGbk);
 
+/* ---------- v4.2.2 标题栏底部分隔线 ----------
+ * 默认不画（标题栏与内容区直接衔接）。
+ * 需要时在 SW_SetTitleBarStyle 的 JSON 里设 "showBottomBorder":1，
+ * 粗细 "bottomBorderHeight":1~8，颜色沿用 "border":"#RRGGBB"。
+ */
+
+
 /* ---------- v4.2 图标字节集 / 内置地址栏 ----------
  * SW_SetTitleIconFromMemory(字节集, 长度)  成功返回 1，失败返回 0
  *   易语言把图片（ICO/PNG/JPG/GIF/BMP）放进 #图片常量 或字节集变量直接传进来，
