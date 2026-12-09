@@ -51,8 +51,9 @@
    4.0.3 = 403（.wvpk v2 加密包：RC4 解密后按 v1 解析，兼容旧明文包）
    4.1.0 = 410（内置标题栏：图标/标题/最小化/最大化/关闭/拖拽，网页零改动）
    4.1.1 = 411（窗口圆角：Win11 DWM 合成层圆角 / Win10 RGN 回退 + 标题栏上圆角）
-   4.2.0 = 420（图标左边距可配 + 内存字节集图标 + 可选内置地址栏，颜色/高度可自定义） */
-#define BRIDGE_VERSION 420
+   4.2.0 = 420（图标左边距可配 + 内存字节集图标 + 可选内置地址栏，颜色/高度可自定义）
+   4.2.1 = 421（修复圆角白边：标题栏不再单独裁 RGN + DWM 边框色可配 + 缝隙填充） */
+#define BRIDGE_VERSION 421
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -118,6 +119,17 @@ static int          g_cornerRadius = 0;
 static bool         g_useDwmCorner = false;   /* true = Win11 DWM 接管，不需要 RGN */
 static WNDPROC      g_oldRootProc = nullptr;  /* 顶层窗口子类（尺寸变化重算 RGN） */
 
+/* v4.2.1 圆角白边修复：
+   ① Win11 的 DWM 圆角是系统固定 ≈8px，v4.2.0 额外给标题栏子窗口套的
+      GDI RGN 圆角半径取用户 radius（如 12），多裁掉的月牙露出画板白底。
+   ② 无边框窗口保留 WS_THICKFRAME 时，DWM 仍会画 1px 系统边框（浅色主题为白）。
+   因此：DWM 路径下标题栏保持矩形；并把 DWM 边框色设成可配颜色。 */
+static COLORREF     g_borderColor = RGB(246, 246, 247);
+static bool         g_borderColorSet = false;  /* true = 用户显式指定，同时启用缝隙填充 */
+static COLORREF EffectiveBorderColor() {
+    return g_borderColorSet ? g_borderColor : g_tbCfg.bg;
+}
+
 /* v4.2 内置地址栏：Edit 子控件 + 自绘配色/圆角 */
 static HWND         g_addrEdit = nullptr;
 static WNDPROC      g_oldAddrProc = nullptr;
@@ -136,7 +148,7 @@ static void PostWindowCommand(int cmd);            /* 前置声明 */
 static void DoWindowCommand(int cmd);              /* 前置声明 */
 static int  TbScale(int v);                       /* 前置声明 */
 static void ApplyWindowRadius();                   /* 前置声明：v4.1.1 圆角 */
-static void ApplyTitleBarRegion(HWND tb);          /* 前置声明：标题栏只圆上方两角 */
+static void ApplyTitleBarRegion(HWND tb);          /* 前置声明：v4.2.1 仅 Win10 裁上圆角 */
 static void EnsureRootHook(HWND host, HWND root);  /* 前置声明 */
 static RECT TbAddressRect(int W, int H);           /* 前置声明：v4.2 地址栏矩形 */
 static void SyncAddressEdit(HWND tb);              /* 前置声明：创建/重排/销毁地址栏 */
@@ -1183,6 +1195,19 @@ static LRESULT CALLBACK TitleBarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProc(h, m, w, l);
 }
 
+/* v4.2.1 圆角缝隙填充：仅当用户显式指定 borderColor 时启用。
+   把宿主（画板）/顶层窗口的客户区底色刷成指定色，圆角处即使留下 1px
+   缝隙也不会露出易语言默认的白色画板背景。 */
+static LRESULT HandleGapErase(HWND h, WPARAM w) {
+    if (!g_borderColorSet) return -1;      /* 未启用，交给原窗口过程 */
+    HDC dc = (HDC)w;
+    RECT rc = {};
+    GetClientRect(h, &rc);
+    HBRUSH br = CreateSolidBrush(g_borderColor);
+    if (br) { FillRect(dc, &rc, br); DeleteObject(br); }
+    return 1;
+}
+
 /* 宿主窗口尺寸/DPI 变化时自动重排：标题栏占顶部，WebView 占剩余区域 */
 static void UpdateLayout(HWND host) {
     if (!host || !IsWindow(host)) return;
@@ -1204,6 +1229,10 @@ static void UpdateLayout(HWND host) {
 }
 
 static LRESULT CALLBACK HostSubclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) {
+        LRESULT g = HandleGapErase(h, w);
+        if (g != -1) return g;
+    }
     if (m == WM_SIZE || m == WM_DPICHANGED || m == WM_WINDOWPOSCHANGED) {
         if (m == WM_DPICHANGED) {
             g_tbDpi = (int)HIWORD(w);
@@ -1268,6 +1297,23 @@ static bool TryDwmCorner(HWND hwnd, int r) {
     return SUCCEEDED(hr);
 }
 
+/* v4.2.1：无边框窗口保留 WS_THICKFRAME 时 DWM 仍会画 1px 系统边框，
+   浅色主题下是白色，圆角处表现为"一点白"。把它染成标题栏背景/自定义色。 */
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+static void TryDwmBorderColor(HWND hwnd, COLORREF cr) {
+    HMODULE h = LoadLibraryW(L"dwmapi.dll");
+    if (!h) return;
+    typedef HRESULT (WINAPI *PFN_DWM)(HWND, DWORD, LPCVOID, DWORD);
+    PFN_DWM f = (PFN_DWM)GetProcAddress(h, "DwmSetWindowAttribute");
+    if (f) {
+        COLORREF c = cr;
+        f(hwnd, DWMWA_BORDER_COLOR, &c, sizeof(c));
+    }
+    FreeLibrary(h);
+}
+
 static void ApplyWindowRadius() {
     HWND root = TbRoot();
     if (!root || !IsWindow(root)) return;
@@ -1276,7 +1322,13 @@ static void ApplyWindowRadius() {
     bool dwmOk = IsWin11OrLater() && TryDwmCorner(root, r);
     g_useDwmCorner = dwmOk;
 
-    if (dwmOk || r <= 0 || IsZoomed(root)) {
+    if (dwmOk) {
+        /* v4.2.1：DWM 路径下同步设置边框色，消除 1px 白边 */
+        TryDwmBorderColor(root, EffectiveBorderColor());
+        SetWindowRgn(root, nullptr, TRUE);
+        return;
+    }
+    if (r <= 0 || IsZoomed(root)) {
         SetWindowRgn(root, nullptr, TRUE);      /* 恢复默认矩形区域 */
         return;
     }
@@ -1291,10 +1343,18 @@ static void ApplyWindowRadius() {
     }
 }
 
-/* 标题栏子窗口只圆上方两角：完整圆角矩形 OR 下半部矩形 */
+/* v4.2.1：Win11 走 DWM 合成层圆角，标题栏必须保持矩形。
+   v4.2.0 在这里额外套了一层 GDI RGN 上圆角，半径取用户 radius（如 12），
+   而 Win11 的 DWM 圆角是系统固定 ≈8px —— 两层半径不一致，多裁出的月牙
+   露出画板白色背景，正是"圆角可以了但角上还有一点白"的根因。
+   Win10 没有 DWM 圆角，顶层窗口用 SetWindowRgn 裁，标题栏仍需自己的
+   上圆角 RGN（半径与顶层一致，不会露白）。 */
 static void ApplyTitleBarRegion(HWND tb) {
     if (!tb || !IsWindow(tb)) return;
-    if (g_cornerRadius <= 0) { SetWindowRgn(tb, nullptr, TRUE); return; }
+    if (g_useDwmCorner || g_cornerRadius <= 0) {
+        SetWindowRgn(tb, nullptr, TRUE);   /* 清掉旧 RGN，恢复矩形 */
+        return;
+    }
     RECT rc = {};
     GetClientRect(tb, &rc);
     int W = rc.right, H = rc.bottom, r = TbScale(g_cornerRadius);
@@ -1313,6 +1373,10 @@ static void ApplyTitleBarRegion(HWND tb) {
 
 /* 顶层窗口子类：尺寸 / 最大化状态变化时重算 RGN（DWM 路径不需要） */
 static LRESULT CALLBACK RootSubclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) {
+        LRESULT g = HandleGapErase(h, w);
+        if (g != -1) return g;
+    }
     if (m == WM_SIZE || m == WM_WINDOWPOSCHANGED || m == WM_DPICHANGED) {
         LRESULT r = CallWindowProc(g_oldRootProc, h, m, w, l);
         if (!g_useDwmCorner) ApplyWindowRadius();
@@ -2199,7 +2263,8 @@ BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* jsonGbk) {
     g_tbCfg.showClose = JsonGetBool(j, "showClose", g_tbCfg.showClose ? 1 : 0) != 0;
     g_tbCfg.showAddress = JsonGetBool(j, "showAddress", g_tbCfg.showAddress ? 1 : 0) != 0;
     std::string c;
-    c = JsonGetString(j, "bg");         if (!c.empty()) g_tbCfg.bg = ParseColor(c, g_tbCfg.bg);
+    bool colorChanged = false;
+    c = JsonGetString(j, "bg");         if (!c.empty()) { g_tbCfg.bg = ParseColor(c, g_tbCfg.bg); colorChanged = true; }
     c = JsonGetString(j, "fg");         if (!c.empty()) g_tbCfg.fg = ParseColor(c, g_tbCfg.fg);
     c = JsonGetString(j, "hover");      if (!c.empty()) g_tbCfg.hover = ParseColor(c, g_tbCfg.hover);
     c = JsonGetString(j, "closeHover"); if (!c.empty()) g_tbCfg.closeHover = ParseColor(c, g_tbCfg.closeHover);
@@ -2207,6 +2272,13 @@ BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* jsonGbk) {
     c = JsonGetString(j, "font");       if (!c.empty()) g_tbCfg.font = Utf8ToWide(c);
     c = JsonGetString(j, "addressBg");  if (!c.empty()) g_tbCfg.addressBg = ParseColor(c, g_tbCfg.addressBg);
     c = JsonGetString(j, "addressFg");  if (!c.empty()) g_tbCfg.addressFg = ParseColor(c, g_tbCfg.addressFg);
+    /* v4.2.1：显式指定边框/缝隙颜色；未指定时自动跟随标题栏 bg */
+    c = JsonGetString(j, "borderColor");
+    if (!c.empty()) {
+        g_borderColor = ParseColor(c, g_borderColor);
+        g_borderColorSet = true;
+        colorChanged = true;
+    }
     if (FindKey(j, "addressText") != std::string::npos)
         SetAddressText(Utf8ToWide(JsonGetString(j, "addressText")));
     /* v4.1.1：radius 作为 SW_SetWindowRadius 的别名，方便在样式里一并设置。
@@ -2224,8 +2296,13 @@ BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* jsonGbk) {
         InvalidateRect(g_tbWnd, nullptr, FALSE);
     }
     if (g_addrEdit && IsWindow(g_addrEdit)) InvalidateRect(g_addrEdit, nullptr, FALSE);
-    if (radiusChanged && g_msgWnd && IsWindow(g_msgWnd))
+    if ((radiusChanged || colorChanged) && g_msgWnd && IsWindow(g_msgWnd))
         PostMessage(g_msgWnd, WM_APP_APPLY_RADIUS, 0, 0);
+    if (colorChanged) {
+        if (g_hostWnd && IsWindow(g_hostWnd)) InvalidateRect(g_hostWnd, nullptr, TRUE);
+        if (g_rootWnd && IsWindow(g_rootWnd) && g_rootWnd != g_hostWnd)
+            InvalidateRect(g_rootWnd, nullptr, TRUE);
+    }
 }
 
 /* 易语言侧主动触发：minimize / maximize / restore / close / drag（不区分大小写） */
@@ -2249,7 +2326,9 @@ BRIDGE_API void BRIDGE_CALL SW_WindowCommand(const char* actionGbk) {
  * 必须在 SW_Init 之前调用一次；也可在就绪后再次调用即时生效。
  * Win11：走 DWM 合成层圆角（含系统阴影，WebView2 子窗口一起被裁，无锯齿）
  * Win10：回退 SetWindowRgn 裁剪（硬边、无阴影），拉伸/最大化自动重算
- * 启用内置标题栏时，标题栏会自动只圆上方两角，左下/右下保持直角。
+ * v4.2.1 起 Win11 下标题栏不再单独裁 RGN（避免与 DWM 圆角半径不一致露白边），
+ * 圆角统一由顶层窗口处理；DWM 的 1px 边框色默认跟随标题栏 bg，可用
+ * SW_SetBorderColor 或样式 borderColor 显式指定。
  * ============================================================ */
 BRIDGE_API void BRIDGE_CALL SW_SetWindowRadius(int radius) {
     if (radius < 0) radius = 0;
@@ -2258,6 +2337,25 @@ BRIDGE_API void BRIDGE_CALL SW_SetWindowRadius(int radius) {
     /* SW_Init 之前 g_msgWnd 还不存在，只存值，由 SW_Init 统一应用 */
     if (g_msgWnd && IsWindow(g_msgWnd))
         PostMessage(g_msgWnd, WM_APP_APPLY_RADIUS, 0, 0);
+}
+
+/* ============================================================
+ * v4.2.1 圆角白边兜底：设置 DWM 边框 / 圆角缝隙颜色
+ *   SW_SetBorderColor("#202124")
+ * 不调用时自动取标题栏 bg（深色标题栏 → 深色边框，白色小角消失）。
+ * 显式调用后，还会把宿主画板/顶层窗口的客户区底色刷成该色，
+ * 这样即使圆角处留下 1px 缝隙，也不会露出易语言默认的白色背景。
+ * 可在 SW_Init 之前或就绪后随时调用。
+ * ============================================================ */
+BRIDGE_API void BRIDGE_CALL SW_SetBorderColor(const char* colorGbk) {
+    if (!colorGbk || !colorGbk[0]) return;
+    g_borderColor = ParseColor(GbkToUtf8(colorGbk), g_borderColor);
+    g_borderColorSet = true;
+    if (g_msgWnd && IsWindow(g_msgWnd))
+        PostMessage(g_msgWnd, WM_APP_APPLY_RADIUS, 0, 0);
+    if (g_hostWnd && IsWindow(g_hostWnd)) InvalidateRect(g_hostWnd, nullptr, TRUE);
+    if (g_rootWnd && IsWindow(g_rootWnd) && g_rootWnd != g_hostWnd)
+        InvalidateRect(g_rootWnd, nullptr, TRUE);
 }
 
 /* ============================================================
@@ -2298,6 +2396,7 @@ BRIDGE_API void BRIDGE_CALL SW_Shutdown() {
     g_oldRootProc = nullptr;
     if (g_rootWnd && IsWindow(g_rootWnd)) SetWindowRgn(g_rootWnd, nullptr, FALSE);
     g_useDwmCorner = false;
+    g_borderColorSet = false;   /* v4.2.1：下次 Init 恢复自动取标题栏 bg */
     /* v4.2：地址栏资源先清，再销毁标题栏（Edit 是它的子窗口） */
     if (g_webview) g_webview->remove_SourceChanged(g_srcToken);
     if (g_addrEdit) { if (IsWindow(g_addrEdit)) DestroyWindow(g_addrEdit); g_addrEdit = nullptr; }

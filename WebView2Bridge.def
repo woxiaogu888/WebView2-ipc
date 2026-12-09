@@ -29,3 +29,4 @@ EXPORTS
     SW_SetWindowRadius = _SW_SetWindowRadius@4 @26
     SW_SetTitleIconFromMemory = _SW_SetTitleIconFromMemory@8 @27
     SW_SetAddressText = _SW_SetAddressText@4 @28
+    SW_SetBorderColor = _SW_SetBorderColor@4 @29

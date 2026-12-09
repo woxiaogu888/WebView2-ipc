@@ -172,10 +172,22 @@ BRIDGE_API void BRIDGE_CALL SW_WindowCommand(const char* actionGbk);
  *   DWM 在合成层裁剪整个窗口树（含 WebView2 子窗口），带系统阴影、无锯齿。
  * Win10 及以下：自动回退 SetWindowRgn(CreateRoundRectRgn)，父窗口区域裁剪子窗口，
  *   四角同样不露方角；拉伸 / 最大化 / 还原时 DLL 自动重算，最大化时自动撤掉裁剪。
- * 启用内置标题栏时，标题栏自动只圆上方两角。
+ * v4.2.1 起 Win11 下标题栏保持矩形（圆角由 DWM 统一裁，避免半径不一致露白边），
+ * 仅 Win10 RGN 回退路径会给标题栏补上方两角。
  * 也可在 SW_SetTitleBarStyle 的 JSON 里用 "radius" 字段一并设置。
  */
 BRIDGE_API void BRIDGE_CALL SW_SetWindowRadius(int radius);
+
+/* ---------- v4.2.1 圆角白边修复 ----------
+ * SW_SetBorderColor("#202124")
+ *   设置 DWM 的 1px 窗口边框颜色 + 圆角缝隙/画板底色。
+ *   不调用时自动取标题栏 bg（深色标题栏 → 深色边框，白色小角消失）。
+ *   显式调用后会把宿主画板/顶层窗口客户区底色刷成该色，
+ *   即使圆角处留下 1px 缝隙也不会露出易语言默认白色背景。
+ *   也可在 SW_SetTitleBarStyle 的 JSON 里用 "borderColor" 字段设置。
+ * 可在 SW_Init 之前或就绪后随时调用。
+ */
+BRIDGE_API void BRIDGE_CALL SW_SetBorderColor(const char* colorGbk);
 
 /* ---------- v4.2 图标字节集 / 内置地址栏 ----------
  * SW_SetTitleIconFromMemory(字节集, 长度)  成功返回 1，失败返回 0
