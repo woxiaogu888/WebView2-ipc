@@ -20,6 +20,7 @@
 #endif
 
 #include <WebView2.h>
+#include <shlwapi.h>
 #include <string>
 #include <deque>
 #include <vector>
@@ -33,6 +34,7 @@
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "shlwapi.lib")
 
 #define WM_APP_API_DISPATCH    (WM_APP + 1)
 #define WM_APP_FLUSH_CALLBACK  (WM_APP + 2)
@@ -41,8 +43,9 @@
 
 /* 版本号：主*10000 + 次*100 + 修，易语言侧可用 SW_GetVersion() 确认加载的是哪一版
    4.0.0 = 400（分片传输 / 前端超时 / 线程安全导出 / Shutdown 等待）
-   4.0.1 = 401（日志脱敏 + SW_SetDevMode 发布加固） */
-#define BRIDGE_VERSION 401
+   4.0.1 = 401（日志脱敏 + SW_SetDevMode 发布加固）
+   4.0.2 = 402（.wvpk 资源包：内存加载，源码不落地） */
+#define BRIDGE_VERSION 402
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -205,6 +208,191 @@ static std::string Utf8ToGbk(const std::string& s) {
     std::string out(n, '\0');
     WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), &out[0], n, nullptr, nullptr);
     return out;
+}
+
+/* ============================================================
+ * 资源包（.wvpk）—— 把整个 web 目录打成一个文件，加载时从内存返回
+ *
+ * 原理：页面通过虚拟主机 https://app.local/ 加载，DLL 拦截该主机下
+ *       所有请求，从内存里的包中取出对应文件直接返回。
+ *       好处：
+ *         1) html/js/css 不落地，用户看不到也改不了源码
+ *         2) 部署只需一个文件，不用同步整个目录
+ *         3) 走 https 虚拟主机而非 file://，clipboard / fetch 全部原生可用
+ *
+ * 容器格式（小端，无压缩）：
+ *   [0..3]   "WVPK"
+ *   [4..7]   version = 1
+ *   [8..11]  fileCount
+ *   随后 fileCount 个条目：
+ *     nameLen(u16) name(UTF-8 相对路径) offset(u32) size(u32)
+ *   offset 为相对【文件开头】的绝对偏移，数据区紧随索引之后。
+ * ============================================================ */
+#define PACK_MAGIC  "WVPK"
+#define PACK_VER    1u
+#define PACK_ORIGIN L"https://app.local/"
+#define PACK_FILTER L"https://app.local/*"
+
+struct PackEntry {
+    unsigned int offset = 0;
+    unsigned int size = 0;
+    std::string mime;
+};
+static std::vector<unsigned char> g_packData;
+static std::map<std::string, PackEntry> g_packIndex;
+static std::mutex g_packMutex;
+static std::atomic<bool> g_packReady{ false };
+static EventRegistrationToken g_resToken;
+
+static std::string PackMime(const std::string& name) {
+    struct { const char* ext; const char* mime; } T[] = {
+        { ".html", "text/html; charset=utf-8" },
+        { ".htm",  "text/html; charset=utf-8" },
+        { ".js",   "text/javascript; charset=utf-8" },
+        { ".mjs",  "text/javascript; charset=utf-8" },
+        { ".css",  "text/css; charset=utf-8" },
+        { ".json", "application/json; charset=utf-8" },
+        { ".svg",  "image/svg+xml" },
+        { ".png",  "image/png" },
+        { ".jpg",  "image/jpeg" },
+        { ".jpeg", "image/jpeg" },
+        { ".gif",  "image/gif" },
+        { ".webp", "image/webp" },
+        { ".ico",  "image/x-icon" },
+        { ".woff", "font/woff" },
+        { ".woff2","font/woff2" },
+        { ".ttf",  "font/ttf" },
+        { ".otf",  "font/otf" },
+        { ".wasm", "application/wasm" },
+        { ".txt",  "text/plain; charset=utf-8" },
+        { ".md",   "text/plain; charset=utf-8" },
+        { ".mp3",  "audio/mpeg" },
+        { ".mp4",  "video/mp4" },
+    };
+    for (const auto& t : T) {
+        size_t n = strlen(t.ext);
+        if (name.size() >= n && _stricmp(name.c_str() + name.size() - n, t.ext) == 0) return t.mime;
+    }
+    return "application/octet-stream";
+}
+
+static unsigned int  RdU32(const unsigned char* p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+static unsigned short RdU16(const unsigned char* p) {
+    return (unsigned short)((unsigned int)p[0] | ((unsigned int)p[1] << 8));
+}
+
+static bool ParsePack(const unsigned char* data, size_t size) {
+    if (!data || size < 12 || memcmp(data, PACK_MAGIC, 4) != 0) return false;
+    if (RdU32(data + 4) != PACK_VER) return false;
+    const unsigned int count = RdU32(data + 8);
+    if (count == 0 || count > 100000) return false;
+
+    std::map<std::string, PackEntry> idx;
+    size_t p = 12;
+    for (unsigned int i = 0; i < count; ++i) {
+        if (p + 2 > size) return false;
+        const unsigned int nameLen = RdU16(data + p); p += 2;
+        if (nameLen == 0 || p + nameLen + 8 > size) return false;
+        std::string name((const char*)data + p, nameLen); p += nameLen;
+        PackEntry e;
+        e.offset = RdU32(data + p); p += 4;
+        e.size = RdU32(data + p); p += 4;
+        if ((size_t)e.offset + e.size > size) return false;
+        e.mime = PackMime(name);
+        idx[name] = e;
+    }
+    if (idx.empty()) return false;
+
+    std::lock_guard<std::mutex> lock(g_packMutex);
+    g_packData.assign(data, data + size);
+    g_packIndex.swap(idx);
+    g_packReady = true;
+    return true;
+}
+
+static bool ReadFileAll(const std::wstring& path, std::vector<unsigned char>& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz = {};
+    BOOL okSize = GetFileSizeEx(h, &sz);
+    if (!okSize || sz.QuadPart <= 0 || sz.QuadPart > (64LL << 20)) { CloseHandle(h); return false; }
+    out.resize((size_t)sz.QuadPart);
+    DWORD read = 0;
+    BOOL ok = ReadFile(h, out.data(), (DWORD)out.size(), &read, nullptr);
+    CloseHandle(h);
+    return ok && read == out.size();
+}
+
+static std::string UrlDecode(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            const int hi = hex(s[i + 1]), lo = hex(s[i + 2]);
+            if (hi >= 0 && lo >= 0) { out += (char)((hi << 4) | lo); i += 2; continue; }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+/* https://app.local/js/bridge.js?v=1  ->  js/bridge.js */
+static std::string UriToRelPath(const std::wstring& uri) {
+    std::string u = WideToUtf8(uri);
+    const size_t scheme = u.find("://");
+    if (scheme != std::string::npos) {
+        const size_t slash = u.find('/', scheme + 3);
+        u = (slash == std::string::npos) ? "/" : u.substr(slash);
+    }
+    const size_t tail = u.find_first_of("?#");
+    if (tail != std::string::npos) u = u.substr(0, tail);
+    while (!u.empty() && u[0] == '/') u.erase(u.begin());
+    return UrlDecode(u);
+}
+
+/* 从包里取资源并写回响应；找不到返回 404，让页面自己暴露问题 */
+static void ServePackResource(ICoreWebView2WebResourceRequestedEventArgs* args, const std::wstring& uri) {
+    if (!g_env || !args) return;
+
+    std::lock_guard<std::mutex> lock(g_packMutex);
+    std::string rel = UriToRelPath(uri);
+    if (rel.empty()) rel = "index.html";
+
+    auto it = g_packIndex.find(rel);
+    if (it == g_packIndex.end()) it = g_packIndex.find(rel + "/index.html");
+
+    ICoreWebView2WebResourceResponse* resp = nullptr;
+    if (it == g_packIndex.end()) {
+        g_env->CreateWebResourceResponse(nullptr, 404, L"Not Found", nullptr, &resp);
+        if (resp) { args->put_Response(resp); resp->Release(); }
+        return;
+    }
+
+    const PackEntry& e = it->second;
+    IStream* stream = SHCreateMemStream(g_packData.data() + e.offset, e.size);
+    if (!stream) return;
+    if (FAILED(g_env->CreateWebResourceResponse(stream, 200, L"OK", nullptr, &resp)) || !resp) {
+        stream->Release();
+        return;
+    }
+    stream->Release();
+    ICoreWebView2HttpResponseHeaders* h = nullptr;
+    if (SUCCEEDED(resp->get_Headers(&h)) && h) {
+        std::wstring mime = Utf8ToWide(e.mime);
+        h->AppendHeader(L"Content-Type", mime.c_str());
+        h->AppendHeader(L"Cache-Control", L"no-cache");
+        h->Release();
+    }
+    args->put_Response(resp);
+    resp->Release();
 }
 
 /* ---------------- 极简 JSON 字段读取（够桥接协议用，零依赖） ---------------- */
@@ -575,6 +763,38 @@ public:
     }
 };
 
+/* 资源包请求拦截：把 https://app.local/xxx 交给内存包处理 */
+class WebResourceHandler : public ICoreWebView2WebResourceRequestedEventHandler {
+    LONG ref_;
+public:
+    WebResourceHandler() : ref_(1) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2WebResourceRequestedEventHandler) {
+            *ppv = static_cast<ICoreWebView2WebResourceRequestedEventHandler*>(this);
+            AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) override {
+        if (!args) return S_OK;
+        ICoreWebView2WebResourceRequest* req = nullptr;
+        if (FAILED(args->get_Request(&req)) || !req) return S_OK;
+        LPWSTR uri = nullptr;
+        if (SUCCEEDED(req->get_Uri(&uri)) && uri) {
+            ServePackResource(args, uri);
+            CoTaskMemFree(uri);
+        }
+        req->Release();
+        return S_OK;
+    }
+};
+
 /* 把当前配置应用到 WebView2（在 UI 线程调用）。
    接口归属（按 NuGet WebView2.h）：
      ICoreWebView2Settings   : devTools/statusBar/scriptDialogs/contextMenus/zoomControl
@@ -644,6 +864,17 @@ public:
             GetClientRect(g_hostWnd, &rc);
             g_controller->put_Bounds(rc);
             ApplyConfigToWebView();
+
+            /* 已加载资源包：把 app.local 的请求全部交给内存包处理。
+               必须在 Navigate 之前注册，否则首页请求会打不到。 */
+            if (g_packReady.load()) {
+                g_webview->AddWebResourceRequestedFilter(
+                    PACK_FILTER, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                WebResourceHandler* rh = new WebResourceHandler();
+                g_webview->add_WebResourceRequested(rh, &g_resToken);
+                rh->Release();
+            }
+
             g_webview->Navigate(g_startUrl.c_str());
             g_ready = true;
         }
@@ -775,6 +1006,13 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
     g_uiThreadId = GetCurrentThreadId();   /* SW_Init 必须在宿主 UI 线程调用 */
     std::wstring udf = Utf8ToWide(GbkToUtf8(userDataDirGbk ? userDataDirGbk : ""));
     g_startUrl = Utf8ToWide(GbkToUtf8(startUrlGbk ? startUrlGbk : ""));
+
+    /* 已加载资源包时，若起始地址是空或是 file:// 本地路径，
+       自动改走虚拟主机 —— 这样旧代码不用改 startUrl 就能切到包模式。 */
+    if (g_packReady.load() &&
+        (g_startUrl.empty() || g_startUrl.rfind(L"file:", 0) == 0)) {
+        g_startUrl = PACK_ORIGIN L"index.html";
+    }
     if (!udf.empty()) CreateDirectoryW(udf.c_str(), nullptr);
     g_diagDir = udf;
     if (!udf.empty()) {
@@ -911,6 +1149,33 @@ BRIDGE_API int BRIDGE_CALL SW_GetVersion() {
 BRIDGE_API void BRIDGE_CALL SW_SetChunkSize(int kb) {
     std::lock_guard<std::mutex> lock(g_chunkCfgMutex);
     g_chunkSize = kb <= 0 ? 0 : kb * 1024;
+}
+
+/* ---------- 资源包 ---------- */
+
+/* 从文件加载 .wvpk 包（必须在 SW_Init 之前调用）。成功返回 1。
+   加载后整个包常驻内存，之后磁盘上的包文件即使被删除/替换也不影响运行。 */
+BRIDGE_API int BRIDGE_CALL SW_LoadPack(const char* packPathGbk) {
+    if (!packPathGbk || !packPathGbk[0]) return 0;
+    std::vector<unsigned char> buf;
+    if (!ReadFileAll(Utf8ToWide(GbkToUtf8(packPathGbk)), buf)) return 0;
+    if (!ParsePack(buf.data(), buf.size())) return 0;
+    if (g_startUrl.empty()) g_startUrl = PACK_ORIGIN L"index.html";
+    return 1;
+}
+
+/* 直接从内存加载包（易语言把字节集存在变量里时用这个）。
+   ptr 用 取变量数据地址 (数据) 传入，size 为字节数。必须是 SW_Init 之前调用。 */
+BRIDGE_API int BRIDGE_CALL SW_LoadPackFromMemory(const void* data, int size) {
+    if (!data || size <= 0) return 0;
+    if (!ParsePack((const unsigned char*)data, (size_t)size)) return 0;
+    if (g_startUrl.empty()) g_startUrl = PACK_ORIGIN L"index.html";
+    return 1;
+}
+
+/* 是否已加载资源包（1 = 是） */
+BRIDGE_API int BRIDGE_CALL SW_PackReady() {
+    return g_packReady.load() ? 1 : 0;
 }
 
 /* 单项配置：name 为 ASCII 选项名（不区分大小写），value 0/1
