@@ -77,8 +77,9 @@ BRIDGE_API void BRIDGE_CALL SW_SetChunkSize(int kb);
  * 即便磁盘上的包文件之后被替换也不影响运行。
  *
  *   SW_LoadPack("D:\\app\\web.wvpk")            从文件加载，成功返回 1
- *   SW_LoadPackFromMemory(取变量数据地址(包), 长度)  从内存字节集加载，成功返回 1
- *   SW_PackReady()                              1 = 已加载
+ *   SW_LoadPackFromMemory(包字节集, 长度)  从内存字节集加载，成功返回 1
+ *   SW_PackReady()                          1 = 已加载
+ *   SW_SetPackKey("自定义密钥")            设置 v2 加密包密钥（可省略，用内置密钥）
  *
  * 加载包后，SW_Init 的 startUrl 若为空或是 file:// 路径，
  * 会自动改为 https://app.local/index.html，旧代码无需改动。
@@ -86,6 +87,7 @@ BRIDGE_API void BRIDGE_CALL SW_SetChunkSize(int kb);
 BRIDGE_API int  BRIDGE_CALL SW_LoadPack(const char* packPathGbk);
 BRIDGE_API int  BRIDGE_CALL SW_LoadPackFromMemory(const void* data, int size);
 BRIDGE_API int  BRIDGE_CALL SW_PackReady();
+BRIDGE_API void BRIDGE_CALL SW_SetPackKey(const char* key);
 
 /* ---------- 启动配置（易语言友好） ----------
  *

@@ -44,8 +44,9 @@
 /* 版本号：主*10000 + 次*100 + 修，易语言侧可用 SW_GetVersion() 确认加载的是哪一版
    4.0.0 = 400（分片传输 / 前端超时 / 线程安全导出 / Shutdown 等待）
    4.0.1 = 401（日志脱敏 + SW_SetDevMode 发布加固）
-   4.0.2 = 402（.wvpk 资源包：内存加载，源码不落地） */
-#define BRIDGE_VERSION 402
+   4.0.2 = 402（.wvpk 资源包：内存加载，源码不落地）
+   4.0.3 = 403（.wvpk v2 加密包：RC4 解密后按 v1 解析，兼容旧明文包） */
+#define BRIDGE_VERSION 403
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -228,8 +229,11 @@ static std::string Utf8ToGbk(const std::string& s) {
  *     nameLen(u16) name(UTF-8 相对路径) offset(u32) size(u32)
  *   offset 为相对【文件开头】的绝对偏移，数据区紧随索引之后。
  * ============================================================ */
-#define PACK_MAGIC  "WVPK"
-#define PACK_VER    1u
+#define PACK_MAGIC       "WVPK"
+#define PACK_VER         1u   /* v1: 明文包 */
+#define PACK_VER_ENC     2u   /* v2: RC4 加密包 */
+#define PACK_ENC_CHECK   0x1A2B3C4Du
+#define PACK_DEFAULT_KEY "WVPK-WebView2Bridge-2026"
 #define PACK_ORIGIN L"https://app.local/"
 #define PACK_FILTER L"https://app.local/*"
 
@@ -243,6 +247,7 @@ static std::map<std::string, PackEntry> g_packIndex;
 static std::mutex g_packMutex;
 static std::atomic<bool> g_packReady{ false };
 static EventRegistrationToken g_resToken;
+static std::string g_packKey = PACK_DEFAULT_KEY;
 
 static std::string PackMime(const std::string& name) {
     struct { const char* ext; const char* mime; } T[] = {
@@ -283,7 +288,31 @@ static unsigned short RdU16(const unsigned char* p) {
     return (unsigned short)((unsigned int)p[0] | ((unsigned int)p[1] << 8));
 }
 
-static bool ParsePack(const unsigned char* data, size_t size) {
+/* ---- RC4 流加密（零依赖，加解密是同一操作；Python 端 wbpack 用同款实现） ----
+   v2 包用它把「v1 包体」整体打乱，记事本打开只会看到乱码。
+   注意：这是防直读混淆，默认密钥内置在 DLL，不能对抗专业逆向；
+   需要更强保护时用 SW_SetPackKey 换成由易语言侧保管的自定义密钥。 */
+struct Rc4State { unsigned char S[256]; int i, j; };
+static void Rc4Init(Rc4State* st, const unsigned char* key, size_t keyLen) {
+    for (int k = 0; k < 256; ++k) st->S[k] = (unsigned char)k;
+    int j = 0;
+    for (int i = 0; i < 256; ++i) {
+        j = (j + st->S[i] + key[i % keyLen]) & 0xFF;
+        unsigned char t = st->S[i]; st->S[i] = st->S[j]; st->S[j] = t;
+    }
+    st->i = 0; st->j = 0;
+}
+static void Rc4Crypt(Rc4State* st, unsigned char* buf, size_t len) {
+    for (size_t n = 0; n < len; ++n) {
+        st->i = (st->i + 1) & 0xFF;
+        st->j = (st->j + st->S[st->i]) & 0xFF;
+        unsigned char t = st->S[st->i]; st->S[st->i] = st->S[st->j]; st->S[st->j] = t;
+        buf[n] ^= st->S[(st->S[st->i] + st->S[st->j]) & 0xFF];
+    }
+}
+
+/* v1 明文包解析（原逻辑，offset 相对文件开头） */
+static bool ParsePackV1(const unsigned char* data, size_t size) {
     if (!data || size < 12 || memcmp(data, PACK_MAGIC, 4) != 0) return false;
     if (RdU32(data + 4) != PACK_VER) return false;
     const unsigned int count = RdU32(data + 8);
@@ -310,6 +339,41 @@ static bool ParsePack(const unsigned char* data, size_t size) {
     g_packIndex.swap(idx);
     g_packReady = true;
     return true;
+}
+
+/* 统一入口：v1 直接解析；v2 先 RC4 解密还原成一份完整 v1 包再解析。
+   v2 布局: "WVPK" | ver=2 | plainLen(u32) | check(u32) | cipher
+   cipher = RC4(v1包[8:])，即 count + 索引 + 数据区，长度 = plainLen - 8 */
+static bool ParsePack(const unsigned char* data, size_t size) {
+    if (!data || size < 12 || memcmp(data, PACK_MAGIC, 4) != 0) return false;
+    const unsigned int ver = RdU32(data + 4);
+    if (ver == PACK_VER) return ParsePackV1(data, size);
+    if (ver != PACK_VER_ENC || size < 16) return false;
+
+    const unsigned int plainLen = RdU32(data + 8);
+    const unsigned int check = RdU32(data + 12);
+    if (check != PACK_ENC_CHECK) return false;
+    if (plainLen < 12 || plainLen > (64u << 20)) return false;
+    const size_t bodyLen = (size_t)plainLen - 8;
+    if (bodyLen != size - 16) return false;          /* 密文长度必须精确匹配 */
+
+    /* 取密钥快照，避免与 SW_SetPackKey 并发读写 */
+    std::string key;
+    {
+        std::lock_guard<std::mutex> lk(g_packMutex);
+        key = g_packKey;
+    }
+    if (key.empty()) key = PACK_DEFAULT_KEY;
+
+    std::vector<unsigned char> plain(plainLen);
+    memcpy(plain.data(), PACK_MAGIC, 4);
+    plain[4] = 1; plain[5] = 0; plain[6] = 0; plain[7] = 0;   /* version = 1 (LE) */
+    memcpy(plain.data() + 8, data + 16, bodyLen);
+    Rc4State st;
+    Rc4Init(&st, (const unsigned char*)key.data(), key.size());
+    Rc4Crypt(&st, plain.data() + 8, bodyLen);
+
+    return ParsePackV1(plain.data(), plain.size());
 }
 
 static bool ReadFileAll(const std::wstring& path, std::vector<unsigned char>& out) {
@@ -1165,7 +1229,9 @@ BRIDGE_API int BRIDGE_CALL SW_LoadPack(const char* packPathGbk) {
 }
 
 /* 直接从内存加载包（易语言把字节集存在变量里时用这个）。
-   ptr 用 取变量数据地址 (数据) 传入，size 为字节数。必须是 SW_Init 之前调用。 */
+   DLL 声明把第一个参数写成「字节集型」，易语言会自动传字节集数据首地址，
+   不要用 取变量数据地址()——它只接受变量，对资源常量会报 10051。
+   size 为字节数。必须是 SW_Init 之前调用；内部会完整复制一份，局部变量可安全释放。 */
 BRIDGE_API int BRIDGE_CALL SW_LoadPackFromMemory(const void* data, int size) {
     if (!data || size <= 0) return 0;
     if (!ParsePack((const unsigned char*)data, (size_t)size)) return 0;
@@ -1176,6 +1242,15 @@ BRIDGE_API int BRIDGE_CALL SW_LoadPackFromMemory(const void* data, int size) {
 /* 是否已加载资源包（1 = 是） */
 BRIDGE_API int BRIDGE_CALL SW_PackReady() {
     return g_packReady.load() ? 1 : 0;
+}
+
+/* 设置 .wvpk v2 加密包的解密密钥（须在 SW_LoadPack / SW_LoadPackFromMemory 之前调用）。
+   不调用则使用内置默认密钥。密钥建议只用 ASCII 字符，打包工具与此处必须完全一致；
+   密钥不匹配时加载函数返回 0。 */
+BRIDGE_API void BRIDGE_CALL SW_SetPackKey(const char* key) {
+    if (!key || !key[0]) return;
+    std::lock_guard<std::mutex> lock(g_packMutex);
+    g_packKey = key;
 }
 
 /* 单项配置：name 为 ASCII 选项名（不区分大小写），value 0/1

@@ -20,3 +20,4 @@ EXPORTS
     SW_LoadPack       = _SW_LoadPack@4        @17
     SW_LoadPackFromMemory = _SW_LoadPackFromMemory@8  @18
     SW_PackReady      = _SW_PackReady@0       @19
+    SW_SetPackKey     = _SW_SetPackKey@4      @20
