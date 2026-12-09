@@ -35,6 +35,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "gdi32.lib")   /* v4.1 标题栏自绘：GDI 对象/双缓冲 */
 
 #define WM_APP_API_DISPATCH    (WM_APP + 1)
 #define WM_APP_FLUSH_CALLBACK  (WM_APP + 2)
