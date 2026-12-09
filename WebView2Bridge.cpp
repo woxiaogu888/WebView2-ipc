@@ -1208,6 +1208,17 @@ static LRESULT HandleGapErase(HWND h, WPARAM w) {
     return 1;
 }
 
+/* v4.2.1：Win11 无边框窗口保留 WS_THICKFRAME 时，系统仍按标准窗口计算
+   一圈不可见非客户区，客户区内缩、DWM 在外缘画 1px 浅色边框 —— 表现为
+   窗口右侧与圆角处一条白边，标题栏按钮 hover 变红时对比最明显。
+   这里把非客户区算成 0（直接返回 0、不调用原窗口过程，rgrc[0] 保持
+   系统提议的窗口矩形），客户区铺满整个窗口；DWM 圆角/阴影由合成层保留。
+   这是 Electron / WinUI 无边框窗口的标准做法。最大化时交回系统处理，
+   避免窗口边缘超出屏幕盖住任务栏；Win10 RGN 回退路径不需要。 */
+static bool HandleNcCalcSize(HWND h, WPARAM w) {
+    return g_useDwmCorner && (w != 0) && !IsZoomed(h);
+}
+
 /* 宿主窗口尺寸/DPI 变化时自动重排：标题栏占顶部，WebView 占剩余区域 */
 static void UpdateLayout(HWND host) {
     if (!host || !IsWindow(host)) return;
@@ -1229,6 +1240,7 @@ static void UpdateLayout(HWND host) {
 }
 
 static LRESULT CALLBACK HostSubclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCCALCSIZE && h == TbRoot() && HandleNcCalcSize(h, w)) return 0;
     if (m == WM_ERASEBKGND) {
         LRESULT g = HandleGapErase(h, w);
         if (g != -1) return g;
@@ -1373,6 +1385,7 @@ static void ApplyTitleBarRegion(HWND tb) {
 
 /* 顶层窗口子类：尺寸 / 最大化状态变化时重算 RGN（DWM 路径不需要） */
 static LRESULT CALLBACK RootSubclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCCALCSIZE && HandleNcCalcSize(h, w)) return 0;
     if (m == WM_ERASEBKGND) {
         LRESULT g = HandleGapErase(h, w);
         if (g != -1) return g;
