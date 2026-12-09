@@ -16,3 +16,4 @@ EXPORTS
     SW_SetBrowserArgs = _SW_SetBrowserArgs@4  @13
     SW_GetVersion     = _SW_GetVersion@0      @14
     SW_SetChunkSize   = _SW_SetChunkSize@4    @15
+    SW_SetDevMode     = _SW_SetDevMode@4      @16
