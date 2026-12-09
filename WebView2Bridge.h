@@ -67,6 +67,26 @@ BRIDGE_API int  BRIDGE_CALL SW_GetVersion();
  * 两端桥自动拼装，业务代码完全无感知。传 0 关闭分片。 */
 BRIDGE_API void BRIDGE_CALL SW_SetChunkSize(int kb);
 
+/* ---------- 资源包（.wvpk）：把整个 web 目录打成一个文件 ----------
+ * 页面从虚拟主机 https://app.local/ 加载，资源全部由 DLL 从内存返回：
+ *   · html/js/css 不落地，用户看不到源码
+ *   · 部署只需一个包文件
+ *   · 走 https 虚拟主机，clipboard / fetch 等原生能力全可用
+ *
+ * 两个加载函数都必须在 SW_Init 之前调用；加载后包常驻内存，
+ * 即便磁盘上的包文件之后被替换也不影响运行。
+ *
+ *   SW_LoadPack("D:\\app\\web.wvpk")            从文件加载，成功返回 1
+ *   SW_LoadPackFromMemory(取变量数据地址(包), 长度)  从内存字节集加载，成功返回 1
+ *   SW_PackReady()                              1 = 已加载
+ *
+ * 加载包后，SW_Init 的 startUrl 若为空或是 file:// 路径，
+ * 会自动改为 https://app.local/index.html，旧代码无需改动。
+ */
+BRIDGE_API int  BRIDGE_CALL SW_LoadPack(const char* packPathGbk);
+BRIDGE_API int  BRIDGE_CALL SW_LoadPackFromMemory(const void* data, int size);
+BRIDGE_API int  BRIDGE_CALL SW_PackReady();
+
 /* ---------- 启动配置（易语言友好） ----------
  *
  * SW_SetOption(name, value)：单项设置，推荐。可在 SW_Init 之前调用
