@@ -128,7 +128,11 @@
         minimize: function () { post({ dir: 'e2h', type: 'window', action: 'minimize' }); },
         maximize: function () { post({ dir: 'e2h', type: 'window', action: 'maximize' }); },
         restore: function () { post({ dir: 'e2h', type: 'window', action: 'restore' }); },
-        drag: function () { post({ dir: 'e2h', type: 'window', action: 'drag' }); }
+        drag: function () { post({ dir: 'e2h', type: 'window', action: 'drag' }); },
+        /* v4.2：设置 DLL 内置地址栏文本；传空串恢复自动跟随当前 URL */
+        setAddress: function (text) {
+            post({ dir: 'e2h', type: 'address', text: String(text == null ? '' : text) });
+        }
     };
 
     /* ---------- 接收宿主回调（含分片拼装） ---------- */

@@ -42,14 +42,17 @@
 #define WM_APP_APPLY_CONFIG    (WM_APP + 3)
 #define WM_APP_RUN_UI          (WM_APP + 4)
 #define WM_APP_WINDOW_CMD      (WM_APP + 5)
+#define WM_APP_APPLY_RADIUS    (WM_APP + 6)
 
 /* 版本号：主*10000 + 次*100 + 修，易语言侧可用 SW_GetVersion() 确认加载的是哪一版
    4.0.0 = 400（分片传输 / 前端超时 / 线程安全导出 / Shutdown 等待）
    4.0.1 = 401（日志脱敏 + SW_SetDevMode 发布加固）
    4.0.2 = 402（.wvpk 资源包：内存加载，源码不落地）
    4.0.3 = 403（.wvpk v2 加密包：RC4 解密后按 v1 解析，兼容旧明文包）
-   4.1.0 = 410（内置标题栏：图标/标题/最小化/最大化/关闭/拖拽，网页零改动） */
-#define BRIDGE_VERSION 410
+   4.1.0 = 410（内置标题栏：图标/标题/最小化/最大化/关闭/拖拽，网页零改动）
+   4.1.1 = 411（窗口圆角：Win11 DWM 合成层圆角 / Win10 RGN 回退 + 标题栏上圆角）
+   4.2.0 = 420（图标左边距可配 + 内存字节集图标 + 可选内置地址栏，颜色/高度可自定义） */
+#define BRIDGE_VERSION 420
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -76,7 +79,9 @@ struct TitleBarCfg {
     int  btnWidth = 46;
     int  iconSize = 18;
     int  fontSize = 13;
-    int  padLeft = 12;
+    int  padLeft = 12;         /* 左内边距（图标/标题起点） */
+    int  iconPadLeft = -1;     /* v4.2：图标单独左边距，-1 = 跟随 padLeft */
+    int  titlePadLeft = 10;    /* v4.2：图标与标题文字之间的间距 */
     bool showMin = true;
     bool showMax = true;
     bool showClose = true;
@@ -86,6 +91,16 @@ struct TitleBarCfg {
     COLORREF closeHover = RGB(232, 17, 35);
     COLORREF border = RGB(214, 215, 219);
     std::wstring font = L"Microsoft YaHei UI";
+
+    /* v4.2 内置地址栏（默认不显示）：显示当前 URL，可输入回车导航 */
+    bool showAddress = false;
+    int  addressWidth = 260;   /* 逻辑像素；0 = 占满标题文字右侧到按钮之间的剩余空间 */
+    int  addressHeight = 26;
+    int  addressRadius = 8;
+    int  addressFontSize = 12;
+    int  addressPadLeft = 10;
+    COLORREF addressBg = RGB(255, 255, 255);
+    COLORREF addressFg = RGB(88, 88, 92);
 };
 static TitleBarCfg  g_tbCfg;
 static HWND         g_tbWnd = nullptr;
@@ -98,6 +113,20 @@ static WNDPROC      g_oldHostProc = nullptr;
 static int          g_tbDpi = 96;
 static HWND         g_rootWnd = nullptr;   /* 真正的顶层窗口：g_hostWnd 可能只是画板 */
 
+/* v4.1.1 窗口圆角：逻辑像素，按窗口 DPI 缩放；0 = 方角 */
+static int          g_cornerRadius = 0;
+static bool         g_useDwmCorner = false;   /* true = Win11 DWM 接管，不需要 RGN */
+static WNDPROC      g_oldRootProc = nullptr;  /* 顶层窗口子类（尺寸变化重算 RGN） */
+
+/* v4.2 内置地址栏：Edit 子控件 + 自绘配色/圆角 */
+static HWND         g_addrEdit = nullptr;
+static WNDPROC      g_oldAddrProc = nullptr;
+static HBRUSH       g_addrBrush = nullptr;
+static COLORREF     g_addrBrushColor = RGB(255, 255, 255);
+static HFONT        g_addrFont = nullptr;
+static std::wstring g_addrText;              /* 自定义/初始地址文本（空 = 跟随 URL） */
+static EventRegistrationToken g_srcToken;    /* SourceChanged 自动同步 URL */
+
 /* 易语言常把"画板"句柄传给 SW_Init，窗口命令必须作用于顶层窗口，
    否则 ShowWindow / WM_CLOSE / HTCAPTION 拖拽全部无效。 */
 static HWND TbRoot() { return g_rootWnd ? g_rootWnd : g_hostWnd; }
@@ -106,6 +135,13 @@ static void UpdateLayout(HWND host);               /* 前置声明 */
 static void PostWindowCommand(int cmd);            /* 前置声明 */
 static void DoWindowCommand(int cmd);              /* 前置声明 */
 static int  TbScale(int v);                       /* 前置声明 */
+static void ApplyWindowRadius();                   /* 前置声明：v4.1.1 圆角 */
+static void ApplyTitleBarRegion(HWND tb);          /* 前置声明：标题栏只圆上方两角 */
+static void EnsureRootHook(HWND host, HWND root);  /* 前置声明 */
+static RECT TbAddressRect(int W, int H);           /* 前置声明：v4.2 地址栏矩形 */
+static void SyncAddressEdit(HWND tb);              /* 前置声明：创建/重排/销毁地址栏 */
+static void SetAddressText(const std::wstring& t); /* 前置声明：设置地址栏文本 */
+static HICON IconFromMemory(const void* data, int size);  /* 前置声明：字节集图标 */
 
 
 /* API 分发诊断日志：把前端报文解析出的字段落到 sw_api_log.txt，
@@ -736,6 +772,9 @@ static void HandleWebMessage(const std::string& json) {
         else if (action == "restore")  cmd = 3;
         else if (action == "drag")     cmd = 4;
         if (cmd >= 0) PostWindowCommand(cmd);
+    } else if (type == "address") {
+        /* v4.2：网页主动设置地址栏文本（传空串恢复自动跟随 URL） */
+        SetAddressText(Utf8ToWide(JsonGetString(json, "text")));
     }
 }
 
@@ -882,6 +921,109 @@ static int TbButtonsLeft(int W) {
     return left;
 }
 
+/* ---------------- v4.2 内置地址栏 ----------------
+   标题栏中部放一个真正的 Edit 子控件（可输入、可复制、可聚焦），
+   用 WM_CTLCOLOR 自绘配色 + SetWindowRgn 做圆角，回车直接导航。
+   不显示地址栏时（默认）这里全部不生效，老界面完全不变。 */
+static RECT TbAddressRect(int W, int H) {
+    RECT empty = { 0, 0, 0, 0 };
+    if (!g_tbCfg.showAddress) return empty;
+    int gap = TbScale(8);
+    int right = TbButtonsLeft(W) - gap;
+    int minLeft = TbScale(120);                 /* 至少给图标 + 标题留这么宽 */
+    int want = (g_tbCfg.addressWidth > 0)
+             ? TbScale(g_tbCfg.addressWidth)
+             : (right - minLeft - gap);         /* 0 = 占满剩余空间 */
+    int left = right - want;
+    if (left < minLeft) left = minLeft;
+    int w = right - left;
+    if (w < TbScale(80)) return empty;          /* 窗口太窄，暂时不显示 */
+    int h = TbScale(g_tbCfg.addressHeight);
+    if (h > H - TbScale(6)) h = H - TbScale(6);
+    if (h < TbScale(16)) return empty;
+    int top = (H - h) / 2;
+    RECT r = { left, top, right, top + h };
+    return r;
+}
+
+static HBRUSH AddressBrush() {
+    if (g_addrBrush && g_addrBrushColor == g_tbCfg.addressBg) return g_addrBrush;
+    if (g_addrBrush) { DeleteObject(g_addrBrush); g_addrBrush = nullptr; }
+    g_addrBrushColor = g_tbCfg.addressBg;
+    g_addrBrush = CreateSolidBrush(g_tbCfg.addressBg);
+    return g_addrBrush;
+}
+
+static void SetAddressText(const std::wstring& t) {
+    g_addrText = t;
+    if (g_addrEdit && IsWindow(g_addrEdit)) SetWindowTextW(g_addrEdit, t.c_str());
+}
+
+/* 回车导航：本回调在 UI 线程，直接调 WebView2 */
+static LRESULT CALLBACK AddrEditProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_KEYDOWN && w == VK_RETURN) {
+        wchar_t buf[2048] = {};
+        GetWindowTextW(h, buf, 2048);
+        std::wstring url = buf;
+        if (!url.empty()) {
+            if (url.find(L"://") == std::wstring::npos &&
+                url.find(L"about:") != 0 && url.find(L"data:")  != 0 &&
+                url.find(L"file:")  != 0 && url.find(L"app://") != 0)
+                url = L"https://" + url;
+            if (g_webview) g_webview->Navigate(url.c_str());
+        }
+        return 0;
+    }
+    if (m == WM_NCDESTROY && g_oldAddrProc) {
+        WNDPROC old = g_oldAddrProc;
+        g_oldAddrProc = nullptr;
+        SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)old);
+        return CallWindowProc(old, h, m, w, l);
+    }
+    return CallWindowProc(g_oldAddrProc, h, m, w, l);
+}
+
+static void SyncAddressEdit(HWND tb) {
+    if (!tb || !IsWindow(tb)) return;
+    RECT rc = {};
+    GetClientRect(tb, &rc);
+    RECT ar = TbAddressRect(rc.right, rc.bottom);
+    if (ar.right <= ar.left) {
+        if (g_addrEdit) { DestroyWindow(g_addrEdit); g_addrEdit = nullptr; }
+        return;
+    }
+    if (!g_addrEdit || !IsWindow(g_addrEdit)) {
+        g_addrEdit = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT,
+            ar.left, ar.top, ar.right - ar.left, ar.bottom - ar.top,
+            tb, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!g_addrEdit) return;
+        g_oldAddrProc = (WNDPROC)GetWindowLongPtrW(g_addrEdit, GWLP_WNDPROC);
+        SetWindowLongPtrW(g_addrEdit, GWLP_WNDPROC, (LONG_PTR)AddrEditProc);
+        if (!g_addrText.empty()) SetWindowTextW(g_addrEdit, g_addrText.c_str());
+    } else {
+        MoveWindow(g_addrEdit, ar.left, ar.top,
+                   ar.right - ar.left, ar.bottom - ar.top, TRUE);
+    }
+    if (g_addrFont) { DeleteObject(g_addrFont); g_addrFont = nullptr; }
+    g_addrFont = CreateFontW(-TbScale(g_tbCfg.addressFontSize), 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, g_tbCfg.font.c_str());
+    SendMessage(g_addrEdit, WM_SETFONT, (WPARAM)g_addrFont, TRUE);
+    SendMessage(g_addrEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+        (LPARAM)MAKELONG(TbScale(g_tbCfg.addressPadLeft), TbScale(6)));
+    int r = TbScale(g_tbCfg.addressRadius);
+    if (r > 0) {
+        int w = ar.right - ar.left, h = ar.bottom - ar.top;
+        if (r > h / 2) r = h / 2;
+        HRGN rg = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+        if (rg) { if (SetWindowRgn(g_addrEdit, rg, TRUE) == 0) DeleteObject(rg); }
+    } else {
+        SetWindowRgn(g_addrEdit, nullptr, TRUE);
+    }
+    InvalidateRect(g_addrEdit, nullptr, FALSE);
+}
+
 static void DrawBtnGlyph(HDC dc, int cmd, int cx, int cy, COLORREF color, bool zoomed) {
     int penW = TbScale(1); if (penW < 1) penW = 1;
     HPEN pen = CreatePen(PS_SOLID, penW, color);
@@ -931,13 +1073,14 @@ static void TbPaint(HWND h) {
         }
     }
 
-    /* 左侧图标 + 标题文字 */
+    /* 左侧图标 + 标题文字（v4.2：图标左边距可单独设置） */
     int pad = TbScale(g_tbCfg.padLeft);
+    int iconPad = (g_tbCfg.iconPadLeft >= 0) ? TbScale(g_tbCfg.iconPadLeft) : pad;
     int isz = TbScale(g_tbCfg.iconSize);
     int textLeft = pad;
     if (g_tbIcon) {
-        DrawIconEx(mem, pad, (H - isz) / 2, g_tbIcon, isz, isz, 0, nullptr, DI_NORMAL | DI_COMPAT);
-        textLeft = pad + isz + TbScale(10);
+        DrawIconEx(mem, iconPad, (H - isz) / 2, g_tbIcon, isz, isz, 0, nullptr, DI_NORMAL | DI_COMPAT);
+        textLeft = iconPad + isz + TbScale(g_tbCfg.titlePadLeft);
     }
     HFONT font = CreateFontW(-TbScale(g_tbCfg.fontSize), 0, 0, 0, FW_NORMAL,
         FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -945,7 +1088,10 @@ static void TbPaint(HWND h) {
     HFONT oldFont = (HFONT)SelectObject(mem, font);
     SetBkMode(mem, TRANSPARENT);
     SetTextColor(mem, g_tbCfg.fg);
-    RECT tr = { textLeft, 0, TbButtonsLeft(W) - TbScale(8), H };
+    RECT ar = TbAddressRect(W, H);
+    int titleRight = (ar.right > ar.left) ? (ar.left - TbScale(8))
+                                          : (TbButtonsLeft(W) - TbScale(8));
+    RECT tr = { textLeft, 0, titleRight, H };
     if (tr.right < tr.left) tr.right = tr.left;
     DrawTextW(mem, g_tbTitle.c_str(), -1, &tr,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -1026,6 +1172,13 @@ static LRESULT CALLBACK TitleBarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SETCURSOR:
         SetCursor(LoadCursor(nullptr, IDC_ARROW));
         return TRUE;
+    case WM_CTLCOLOREDIT:                 /* v4.2 地址栏配色 */
+    case WM_CTLCOLORSTATIC: {
+        HDC edc = (HDC)w;
+        SetTextColor(edc, g_tbCfg.addressFg);
+        SetBkColor(edc, g_tbCfg.addressBg);
+        return (LRESULT)AddressBrush();
+    }
     }
     return DefWindowProc(h, m, w, l);
 }
@@ -1036,8 +1189,11 @@ static void UpdateLayout(HWND host) {
     RECT rc = {}; GetClientRect(host, &rc);
     int W = rc.right - rc.left, H = rc.bottom - rc.top;
     int h = TbScale(g_tbCfg.height);
-    if (g_tbEnabled && g_tbWnd && IsWindow(g_tbWnd))
+    if (g_tbEnabled && g_tbWnd && IsWindow(g_tbWnd)) {
         MoveWindow(g_tbWnd, 0, 0, W, h, TRUE);
+        ApplyTitleBarRegion(g_tbWnd);      /* v4.1.1：标题栏跟随窗口圆角 */
+        SyncAddressEdit(g_tbWnd);          /* v4.2：地址栏随标题栏重排 */
+    }
     if (g_controller) {
         RECT b;
         b.left = 0; b.top = g_tbEnabled ? h : 0;
@@ -1055,6 +1211,7 @@ static LRESULT CALLBACK HostSubclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         LRESULT r = CallWindowProc(g_oldHostProc, h, m, w, l);
         UpdateLayout(h);
+        if (!g_useDwmCorner) ApplyWindowRadius();   /* v4.1.1：Win10 RGN 随尺寸重算 */
         return r;
     }
     if (m == WM_NCDESTROY) {
@@ -1066,6 +1223,117 @@ static LRESULT CALLBACK HostSubclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return CallWindowProc(old ? old : DefWindowProcW, h, m, w, l);
     }
     return CallWindowProc(g_oldHostProc, h, m, w, l);
+}
+
+/* ---------------- v4.1.1 窗口圆角 ----------------
+   Win11 (build >= 22000)：DWMWA_WINDOW_CORNER_PREFERENCE。由 DWM 在合成层
+     裁剪整个窗口树（包含 WebView2 子窗口），带系统阴影、无锯齿，效果最好。
+     v4.1 的 MakeBorderless 特意保留 WS_THICKFRAME，正是 DWM 圆角生效的前提。
+   Win10 及以下：回退 SetWindowRgn(CreateRoundRectRgn)。父窗口区域会裁剪
+     子窗口，所以 WebView2 四角同样不会露出方角；代价是硬边、无 DWM 阴影。
+   最大化 / radius=0 时自动撤掉 RGN，避免屏幕四角被切掉。 */
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND   1
+#define DWMWCP_ROUND        2
+#define DWMWCP_ROUNDSMALL   3
+#endif
+
+/* RtlGetNtVersionNumbers 不受 manifest 影响，比 GetVersionEx 可靠 */
+static bool IsWin11OrLater() {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    typedef void (WINAPI *PFN_VER)(DWORD*, DWORD*, DWORD*);
+    PFN_VER f = (PFN_VER)GetProcAddress(ntdll, "RtlGetNtVersionNumbers");
+    if (!f) return false;
+    DWORD major = 0, minor = 0, build = 0;
+    f(&major, &minor, &build);
+    build &= 0xFFFF;
+    return (major > 10) || (major == 10 && build >= 22000);
+}
+
+/* 动态加载，避免新增 dwmapi.lib 链接依赖 */
+static bool TryDwmCorner(HWND hwnd, int r) {
+    HMODULE h = LoadLibraryW(L"dwmapi.dll");
+    if (!h) return false;
+    typedef HRESULT (WINAPI *PFN_DWM)(HWND, DWORD, LPCVOID, DWORD);
+    PFN_DWM f = (PFN_DWM)GetProcAddress(h, "DwmSetWindowAttribute");
+    if (!f) { FreeLibrary(h); return false; }
+    int pref = (r <= 0) ? DWMWCP_DONOTROUND
+             : (r <= 6) ? DWMWCP_ROUNDSMALL : DWMWCP_ROUND;
+    HRESULT hr = f(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
+    FreeLibrary(h);
+    return SUCCEEDED(hr);
+}
+
+static void ApplyWindowRadius() {
+    HWND root = TbRoot();
+    if (!root || !IsWindow(root)) return;
+    int r = (g_cornerRadius > 0) ? TbScale(g_cornerRadius) : 0;
+
+    bool dwmOk = IsWin11OrLater() && TryDwmCorner(root, r);
+    g_useDwmCorner = dwmOk;
+
+    if (dwmOk || r <= 0 || IsZoomed(root)) {
+        SetWindowRgn(root, nullptr, TRUE);      /* 恢复默认矩形区域 */
+        return;
+    }
+    RECT rc = {};
+    GetWindowRect(root, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+    HRGN rg = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+    if (rg) {
+        if (SetWindowRgn(root, rg, TRUE) == 0) DeleteObject(rg);
+        /* 成功后 rg 归系统所有，禁止 DeleteObject */
+    }
+}
+
+/* 标题栏子窗口只圆上方两角：完整圆角矩形 OR 下半部矩形 */
+static void ApplyTitleBarRegion(HWND tb) {
+    if (!tb || !IsWindow(tb)) return;
+    if (g_cornerRadius <= 0) { SetWindowRgn(tb, nullptr, TRUE); return; }
+    RECT rc = {};
+    GetClientRect(tb, &rc);
+    int W = rc.right, H = rc.bottom, r = TbScale(g_cornerRadius);
+    if (W <= 0 || H <= 0 || r <= 0) return;
+    if (r > H / 2) r = H / 2;
+    HRGN a = CreateRoundRectRgn(0, 0, W + 1, H + 1, r * 2, r * 2);
+    HRGN b = CreateRectRgn(0, r, W + 1, H + 1);
+    HRGN c = CreateRectRgn(0, 0, 1, 1);
+    if (a && b && c) {
+        CombineRgn(c, a, b, RGN_OR);
+        if (SetWindowRgn(tb, c, TRUE) == 0) DeleteObject(c);
+    }
+    if (a) DeleteObject(a);
+    if (b) DeleteObject(b);
+}
+
+/* 顶层窗口子类：尺寸 / 最大化状态变化时重算 RGN（DWM 路径不需要） */
+static LRESULT CALLBACK RootSubclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SIZE || m == WM_WINDOWPOSCHANGED || m == WM_DPICHANGED) {
+        LRESULT r = CallWindowProc(g_oldRootProc, h, m, w, l);
+        if (!g_useDwmCorner) ApplyWindowRadius();
+        return r;
+    }
+    if (m == WM_NCDESTROY) {
+        WNDPROC old = g_oldRootProc;
+        if (old) {
+            SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)old);
+            g_oldRootProc = nullptr;
+        }
+        return CallWindowProc(old ? old : DefWindowProcW, h, m, w, l);
+    }
+    return CallWindowProc(g_oldRootProc, h, m, w, l);
+}
+
+static void EnsureRootHook(HWND host, HWND root) {
+    if (!root || !IsWindow(root) || g_oldRootProc) return;
+    if (root == host && g_oldHostProc) return;  /* HostSubclassProc 已接管 WM_SIZE */
+    g_oldRootProc = (WNDPROC)GetWindowLongPtrW(root, GWLP_WNDPROC);
+    SetWindowLongPtrW(root, GWLP_WNDPROC, (LONG_PTR)RootSubclassProc);
 }
 
 /* 去掉系统标题栏（保留 WS_THICKFRAME，窗口边缘仍可拉伸） */
@@ -1106,6 +1374,11 @@ static bool CreateTitleBar(HWND host) {
 static LRESULT CALLBACK MsgWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_APP_WINDOW_CMD) {
         DoWindowCommand((int)w);       /* 窗口命令统一在 UI 线程执行 */
+        return 0;
+    }
+    if (m == WM_APP_APPLY_RADIUS) {
+        ApplyWindowRadius();           /* 运行时改圆角，统一在 UI 线程执行 */
+        ApplyTitleBarRegion(g_tbWnd);
         return 0;
     }
     if (m == WM_APP_APPLY_CONFIG) {
@@ -1193,6 +1466,37 @@ public:
         if (SUCCEEDED(args->get_WebMessageAsJson(&json)) && json) {
             HandleWebMessage(WideToUtf8(json));
             CoTaskMemFree(json);
+        }
+        return S_OK;
+    }
+};
+
+/* v4.2：页面地址变化时自动同步到内置地址栏（含网页内部 location 跳转） */
+class SourceChangedHandler : public ICoreWebView2SourceChangedEventHandler {
+    LONG ref_;
+public:
+    SourceChangedHandler() : ref_(1) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2SourceChangedEventHandler) {
+            *ppv = static_cast<ICoreWebView2SourceChangedEventHandler*>(this);
+            AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                     ICoreWebView2SourceChangedEventArgs*) override {
+        if (sender && g_addrEdit && IsWindow(g_addrEdit)) {
+            LPWSTR uri = nullptr;
+            if (SUCCEEDED(sender->get_Source(&uri)) && uri) {
+                if (g_addrText.empty()) SetWindowTextW(g_addrEdit, uri);
+                CoTaskMemFree(uri);
+            }
         }
         return S_OK;
     }
@@ -1295,6 +1599,10 @@ public:
             WebMessageHandler* h = new WebMessageHandler();
             g_webview->add_WebMessageReceived(h, &g_msgToken);
             h->Release();
+            /* v4.2：地址栏自动显示当前 URL（页面内跳转也会触发） */
+            SourceChangedHandler* sh = new SourceChangedHandler();
+            g_webview->add_SourceChanged(sh, &g_srcToken);
+            sh->Release();
             /* v4.1：启用内置标题栏时，Bounds 自动从标题栏下方开始 */
             UpdateLayout(g_hostWnd);
             /* WebView2 的子窗口是异步创建的，可能压在标题栏上面，这里提到最顶层 */
@@ -1487,6 +1795,14 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
         }
         MakeBorderless(root);
         CreateTitleBar(hostWnd);   /* 标题栏与 WebView 同为画板子窗口，坐标系一致 */
+    }
+
+    /* v4.1.1 窗口圆角：无论是否启用内置标题栏都可用。
+       先挂顶层窗口子类（拉伸 / 最大化时重算 RGN），再应用一次。 */
+    if (g_cornerRadius > 0) {
+        EnsureRootHook(hostWnd, g_rootWnd);
+        ApplyWindowRadius();
+        ApplyTitleBarRegion(g_tbWnd);
     }
 
     /* 发布态兜底：把误加的调试参数从启动参数里剔除 */
@@ -1746,6 +2062,76 @@ BRIDGE_API void BRIDGE_CALL SW_SetBrowserArgs(const char* extraArgsGbk) {
 }
 
 /* ============================================================
+ * v4.2：从内存字节集创建 HICON
+ *   ICO 容器：解析 ICONDIR 取第一帧 → CreateIconFromResourceEx（零依赖）
+ *   裸 PNG   ：CreateIconFromResourceEx 也接受 PNG 压缩图标帧
+ *   PNG/JPG/GIF/BMP：动态加载 gdiplus.dll 的 flat API 解码
+ *                    （不用 gdiplus.h / gdiplus.lib，避免 NOMINMAX 冲突与链接依赖）
+ *   返回 nullptr = 格式不支持或数据损坏，易语言侧返回 0。
+ * ============================================================ */
+struct GdipStartupInputEx {
+    UINT32 GdiplusVersion;
+    void*  DebugEventCallback;
+    BOOL   SuppressBackgroundThread;
+    BOOL   SuppressExternalCodecs;
+};
+
+static HICON IconFromMemory(const void* data, int size) {
+    if (!data || size < 4) return nullptr;
+    const BYTE* p = (const BYTE*)data;
+
+    if (size >= 22 && p[0] == 0 && p[1] == 0 && p[2] == 1 && p[3] == 0) {
+        DWORD n = (DWORD)p[14] | ((DWORD)p[15] << 8)
+                | ((DWORD)p[16] << 16) | ((DWORD)p[17] << 24);
+        DWORD off = (DWORD)p[18] | ((DWORD)p[19] << 8)
+                  | ((DWORD)p[20] << 16) | ((DWORD)p[21] << 24);
+        if (n > 0 && off >= 22 && off + n <= (DWORD)size) {
+            HICON h = CreateIconFromResourceEx((PBYTE)(p + off), n,
+                TRUE, 0x00030000, 0, 0, LR_DEFAULTCOLOR);
+            if (h) return h;
+        }
+    }
+    if (size > 8 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G') {
+        HICON h = CreateIconFromResourceEx((PBYTE)p, (DWORD)size,
+            TRUE, 0x00030000, 0, 0, LR_DEFAULTCOLOR);
+        if (h) return h;
+    }
+
+    HMODULE gdip = LoadLibraryW(L"gdiplus.dll");
+    if (!gdip) return nullptr;
+    typedef int  (WINAPI *PFN_START)(ULONG_PTR*, const void*, void*);
+    typedef void (WINAPI *PFN_STOP)(ULONG_PTR);
+    typedef int  (WINAPI *PFN_BMP)(IStream*, void**);
+    typedef int  (WINAPI *PFN_HICON)(void*, HICON*);
+    typedef int  (WINAPI *PFN_FREE)(void*);
+    PFN_START fStart = (PFN_START)GetProcAddress(gdip, "GdiplusStartup");
+    PFN_STOP  fStop  = (PFN_STOP)GetProcAddress(gdip, "GdiplusShutdown");
+    PFN_BMP   fBmp   = (PFN_BMP)GetProcAddress(gdip, "GdipCreateBitmapFromStream");
+    PFN_HICON fIcon  = (PFN_HICON)GetProcAddress(gdip, "GdipCreateHICONFromBitmap");
+    PFN_FREE  fFree  = (PFN_FREE)GetProcAddress(gdip, "GdipDisposeImage");
+    HICON result = nullptr;
+    if (fStart && fStop && fBmp && fIcon && fFree) {
+        IStream* stm = SHCreateMemStream(p, (UINT)size);
+        if (stm) {
+            GdipStartupInputEx si = {};
+            si.GdiplusVersion = 1;
+            ULONG_PTR token = 0;
+            if (fStart(&token, &si, nullptr) == 0) {     /* 0 = GpStatus::Ok */
+                void* bmp = nullptr;
+                if (fBmp(stm, &bmp) == 0 && bmp) {
+                    if (fIcon(bmp, &result) != 0) result = nullptr;
+                    fFree(bmp);
+                }
+                fStop(token);
+            }
+            stm->Release();
+        }
+    }
+    FreeLibrary(gdip);
+    return result;
+}
+
+/* ============================================================
  * v4.1 内置标题栏导出（前 4 个必须在 SW_Init 之前调用）
  *
  *   SW_EnableTitleBar(1)             启用内置标题栏（自动去掉系统标题栏）
@@ -1786,15 +2172,32 @@ BRIDGE_API void BRIDGE_CALL SW_SetTitleIcon(const char* icoPathGbk) {
 BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* jsonGbk) {
     if (!jsonGbk || !jsonGbk[0]) return;
     std::string j = GbkToUtf8(jsonGbk);
-    int v;
-    v = JsonGetInt(j, "height");   if (v >= 20 && v <= 80) g_tbCfg.height = v;
-    v = JsonGetInt(j, "btnWidth"); if (v >= 24 && v <= 80) g_tbCfg.btnWidth = v;
-    v = JsonGetInt(j, "iconSize"); if (v >= 8  && v <= 64) g_tbCfg.iconSize = v;
-    v = JsonGetInt(j, "fontSize"); if (v >= 8  && v <= 32) g_tbCfg.fontSize = v;
-    v = JsonGetInt(j, "padLeft");  if (v >= 0  && v <= 64) g_tbCfg.padLeft = v;
+    /* v4.2 修复：JsonGetInt 找不到键会返回 0，原来 padLeft 的范围判断含 0，
+       导致「没传 padLeft」时默认值 12 被静默改成 0 —— 这正是截图里图标贴边的原因。
+       统一改成「先 FindKey 确认键存在，再 clamp 赋值」。 */
+    auto getIntIf = [&](const char* key, int lo, int hi, int& dst) {
+        if (FindKey(j, key) == std::string::npos) return;
+        int x = JsonGetInt(j, key);
+        if (x < lo) x = lo;
+        if (x > hi) x = hi;
+        dst = x;
+    };
+    getIntIf("height",          20, 80,   g_tbCfg.height);
+    getIntIf("btnWidth",        24, 80,   g_tbCfg.btnWidth);
+    getIntIf("iconSize",         8, 64,   g_tbCfg.iconSize);
+    getIntIf("fontSize",         8, 32,   g_tbCfg.fontSize);
+    getIntIf("padLeft",          0, 128,  g_tbCfg.padLeft);
+    getIntIf("iconPadLeft",     -1, 128,  g_tbCfg.iconPadLeft);   /* -1 = 跟随 padLeft */
+    getIntIf("titlePadLeft",     0, 128,  g_tbCfg.titlePadLeft);
+    getIntIf("addressWidth",     0, 2000, g_tbCfg.addressWidth);  /* 0 = 占满剩余 */
+    getIntIf("addressHeight",   16, 60,   g_tbCfg.addressHeight);
+    getIntIf("addressRadius",    0, 40,   g_tbCfg.addressRadius);
+    getIntIf("addressFontSize",  8, 32,   g_tbCfg.addressFontSize);
+    getIntIf("addressPadLeft",   0, 64,   g_tbCfg.addressPadLeft);
     g_tbCfg.showMin   = JsonGetBool(j, "showMin",   g_tbCfg.showMin ? 1 : 0) != 0;
     g_tbCfg.showMax   = JsonGetBool(j, "showMax",   g_tbCfg.showMax ? 1 : 0) != 0;
     g_tbCfg.showClose = JsonGetBool(j, "showClose", g_tbCfg.showClose ? 1 : 0) != 0;
+    g_tbCfg.showAddress = JsonGetBool(j, "showAddress", g_tbCfg.showAddress ? 1 : 0) != 0;
     std::string c;
     c = JsonGetString(j, "bg");         if (!c.empty()) g_tbCfg.bg = ParseColor(c, g_tbCfg.bg);
     c = JsonGetString(j, "fg");         if (!c.empty()) g_tbCfg.fg = ParseColor(c, g_tbCfg.fg);
@@ -1802,10 +2205,27 @@ BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* jsonGbk) {
     c = JsonGetString(j, "closeHover"); if (!c.empty()) g_tbCfg.closeHover = ParseColor(c, g_tbCfg.closeHover);
     c = JsonGetString(j, "border");     if (!c.empty()) g_tbCfg.border = ParseColor(c, g_tbCfg.border);
     c = JsonGetString(j, "font");       if (!c.empty()) g_tbCfg.font = Utf8ToWide(c);
+    c = JsonGetString(j, "addressBg");  if (!c.empty()) g_tbCfg.addressBg = ParseColor(c, g_tbCfg.addressBg);
+    c = JsonGetString(j, "addressFg");  if (!c.empty()) g_tbCfg.addressFg = ParseColor(c, g_tbCfg.addressFg);
+    if (FindKey(j, "addressText") != std::string::npos)
+        SetAddressText(Utf8ToWide(JsonGetString(j, "addressText")));
+    /* v4.1.1：radius 作为 SW_SetWindowRadius 的别名，方便在样式里一并设置。
+       必须先用 FindKey 判断键是否存在——JsonGetInt 找不到键会返回 0，
+       直接赋值会把之前设好的圆角清掉。 */
+    bool radiusChanged = (FindKey(j, "radius") != std::string::npos);
+    if (radiusChanged) {
+        int rv = JsonGetInt(j, "radius");
+        if (rv < 0) rv = 0;
+        if (rv > 64) rv = 64;
+        g_cornerRadius = rv;
+    }
     if (g_tbWnd && IsWindow(g_tbWnd)) {
-        UpdateLayout(g_hostWnd);
+        UpdateLayout(g_hostWnd);          /* 内部会 SyncAddressEdit */
         InvalidateRect(g_tbWnd, nullptr, FALSE);
     }
+    if (g_addrEdit && IsWindow(g_addrEdit)) InvalidateRect(g_addrEdit, nullptr, FALSE);
+    if (radiusChanged && g_msgWnd && IsWindow(g_msgWnd))
+        PostMessage(g_msgWnd, WM_APP_APPLY_RADIUS, 0, 0);
 }
 
 /* 易语言侧主动触发：minimize / maximize / restore / close / drag（不区分大小写） */
@@ -1822,6 +2242,49 @@ BRIDGE_API void BRIDGE_CALL SW_WindowCommand(const char* actionGbk) {
     if (cmd >= 0) PostWindowCommand(cmd);
 }
 
+/* ============================================================
+ * v4.1.1 窗口圆角
+ *   SW_SetWindowRadius(12)   圆角半径 12 逻辑像素（按 DPI 自动缩放），0 = 方角
+ *
+ * 必须在 SW_Init 之前调用一次；也可在就绪后再次调用即时生效。
+ * Win11：走 DWM 合成层圆角（含系统阴影，WebView2 子窗口一起被裁，无锯齿）
+ * Win10：回退 SetWindowRgn 裁剪（硬边、无阴影），拉伸/最大化自动重算
+ * 启用内置标题栏时，标题栏会自动只圆上方两角，左下/右下保持直角。
+ * ============================================================ */
+BRIDGE_API void BRIDGE_CALL SW_SetWindowRadius(int radius) {
+    if (radius < 0) radius = 0;
+    if (radius > 64) radius = 64;
+    g_cornerRadius = radius;
+    /* SW_Init 之前 g_msgWnd 还不存在，只存值，由 SW_Init 统一应用 */
+    if (g_msgWnd && IsWindow(g_msgWnd))
+        PostMessage(g_msgWnd, WM_APP_APPLY_RADIUS, 0, 0);
+}
+
+/* ============================================================
+ * v4.2 图标字节集 / 地址栏文本
+ *   SW_SetTitleIconFromMemory(字节集, 长度)  成功返回 1
+ *      易语言把图片放进 #图片常量 或变量字节集，不需要落地成 ico 文件。
+ *      支持 ICO / PNG / JPG / GIF / BMP，同时改任务栏图标。
+ *   SW_SetAddressText("...")  设置地址栏文本；传空文本恢复自动跟随 URL。
+ * ============================================================ */
+BRIDGE_API int BRIDGE_CALL SW_SetTitleIconFromMemory(const void* data, int size) {
+    HICON ico = IconFromMemory(data, size);
+    if (!ico) return 0;
+    if (g_tbIcon) DestroyIcon(g_tbIcon);
+    g_tbIcon = ico;
+    HWND root = TbRoot();
+    if (root && IsWindow(root)) {
+        SendMessage(root, WM_SETICON, ICON_SMALL, (LPARAM)ico);
+        SendMessage(root, WM_SETICON, ICON_BIG,   (LPARAM)ico);
+    }
+    if (g_tbWnd && IsWindow(g_tbWnd)) InvalidateRect(g_tbWnd, nullptr, FALSE);
+    return 1;
+}
+
+BRIDGE_API void BRIDGE_CALL SW_SetAddressText(const char* textGbk) {
+    SetAddressText(textGbk ? Utf8ToWide(GbkToUtf8(textGbk)) : L"");
+}
+
 BRIDGE_API void BRIDGE_CALL SW_Shutdown() {
     g_ready = false;
 
@@ -1829,6 +2292,18 @@ BRIDGE_API void BRIDGE_CALL SW_Shutdown() {
     if (g_hostWnd && g_oldHostProc && IsWindow(g_hostWnd))
         SetWindowLongPtrW(g_hostWnd, GWLP_WNDPROC, (LONG_PTR)g_oldHostProc);
     g_oldHostProc = nullptr;
+    /* v4.1.1：恢复顶层窗口 WndProc、清掉圆角 RGN，避免 DLL 卸载后残留钩子 */
+    if (g_rootWnd && g_oldRootProc && IsWindow(g_rootWnd))
+        SetWindowLongPtrW(g_rootWnd, GWLP_WNDPROC, (LONG_PTR)g_oldRootProc);
+    g_oldRootProc = nullptr;
+    if (g_rootWnd && IsWindow(g_rootWnd)) SetWindowRgn(g_rootWnd, nullptr, FALSE);
+    g_useDwmCorner = false;
+    /* v4.2：地址栏资源先清，再销毁标题栏（Edit 是它的子窗口） */
+    if (g_webview) g_webview->remove_SourceChanged(g_srcToken);
+    if (g_addrEdit) { if (IsWindow(g_addrEdit)) DestroyWindow(g_addrEdit); g_addrEdit = nullptr; }
+    if (g_addrFont)  { DeleteObject(g_addrFont);  g_addrFont  = nullptr; }
+    if (g_addrBrush) { DeleteObject(g_addrBrush); g_addrBrush = nullptr; }
+    g_addrText.clear();
     if (g_tbWnd) { if (IsWindow(g_tbWnd)) DestroyWindow(g_tbWnd); g_tbWnd = nullptr; }
     if (g_tbIcon) { DestroyIcon(g_tbIcon); g_tbIcon = nullptr; }
 

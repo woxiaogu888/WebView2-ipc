@@ -26,3 +26,6 @@ EXPORTS
     SW_SetTitleIcon   = _SW_SetTitleIcon@4    @23
     SW_SetTitleBarStyle = _SW_SetTitleBarStyle@4 @24
     SW_WindowCommand  = _SW_WindowCommand@4   @25
+    SW_SetWindowRadius = _SW_SetWindowRadius@4 @26
+    SW_SetTitleIconFromMemory = _SW_SetTitleIconFromMemory@8 @27
+    SW_SetAddressText = _SW_SetAddressText@4 @28

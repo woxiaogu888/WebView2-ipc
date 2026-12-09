@@ -59,7 +59,9 @@ BRIDGE_API void BRIDGE_CALL SW_Resize(int x, int y, int width, int height);
 BRIDGE_API int  BRIDGE_CALL SW_IsReady();
 
 /* 返回 DLL 版本号（主*10000 + 次*100 + 修），用于确认加载的是最新 DLL。
- * 4.0.0 = 400（新增分片传输 / 前端超时 / 线程安全导出 / Shutdown 等待） */
+ * 4.0.0 = 400（分片 / 超时 / 线程安全导出 / Shutdown 等待）
+ * 4.1.0 = 410（内置标题栏）    4.1.1 = 411（窗口圆角）
+ * 4.2.0 = 420（图标间距 / 字节集图标 / 内置地址栏） */
 BRIDGE_API int  BRIDGE_CALL SW_GetVersion();
 
 /* 大消息分片阈值，单位 KB，默认 128。
@@ -161,6 +163,36 @@ BRIDGE_API void BRIDGE_CALL SW_SetTitle(const char* titleGbk);
 BRIDGE_API void BRIDGE_CALL SW_SetTitleIcon(const char* icoPathGbk);
 BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* styleJsonGbk);
 BRIDGE_API void BRIDGE_CALL SW_WindowCommand(const char* actionGbk);
+
+/* ---------- v4.1.1 窗口圆角 ----------
+ *   SW_SetWindowRadius(12)  圆角半径（逻辑像素，按 DPI 缩放），0 = 恢复方角，最大 64
+ *
+ * 必须在 SW_Init 之前调用；就绪后再次调用可即时生效。
+ * Win11 (build>=22000)：DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE)，
+ *   DWM 在合成层裁剪整个窗口树（含 WebView2 子窗口），带系统阴影、无锯齿。
+ * Win10 及以下：自动回退 SetWindowRgn(CreateRoundRectRgn)，父窗口区域裁剪子窗口，
+ *   四角同样不露方角；拉伸 / 最大化 / 还原时 DLL 自动重算，最大化时自动撤掉裁剪。
+ * 启用内置标题栏时，标题栏自动只圆上方两角。
+ * 也可在 SW_SetTitleBarStyle 的 JSON 里用 "radius" 字段一并设置。
+ */
+BRIDGE_API void BRIDGE_CALL SW_SetWindowRadius(int radius);
+
+/* ---------- v4.2 图标字节集 / 内置地址栏 ----------
+ * SW_SetTitleIconFromMemory(字节集, 长度)  成功返回 1，失败返回 0
+ *   易语言把图片（ICO/PNG/JPG/GIF/BMP）放进 #图片常量 或字节集变量直接传进来，
+ *   不用先落地成 .ico 文件；同时会改任务栏图标。首参必须声明为「字节集型」。
+ * SW_SetAddressText("文本")  设置地址栏显示文本；传空串恢复自动跟随当前 URL。
+ *
+ * 内置地址栏由 SW_SetTitleBarStyle 的 JSON 控制：
+ *   showAddress(1/0), addressWidth(0=自适应), addressHeight, addressRadius,
+ *   addressFontSize, addressPadLeft, addressBg("#RRGGBB"), addressFg, addressText
+ * 可输入网址并回车导航，页面内跳转时 URL 由 DLL 自动同步。
+ *
+ * 标题栏左侧间距：padLeft（整体左内边距）、iconPadLeft（图标单独左边距，
+ * -1=跟随 padLeft）、titlePadLeft（图标与标题文字间距）。
+ */
+BRIDGE_API int  BRIDGE_CALL SW_SetTitleIconFromMemory(const void* data, int size);
+BRIDGE_API void BRIDGE_CALL SW_SetAddressText(const char* textGbk);
 
 /* 释放资源 */
 BRIDGE_API void BRIDGE_CALL SW_Shutdown();
