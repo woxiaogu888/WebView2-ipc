@@ -78,12 +78,27 @@ BRIDGE_API void BRIDGE_CALL SW_SetChunkSize(int kb);
  *     "zoom"            缩放          1=允许 0=禁止（Ctrl+滚轮/双指）
  *     "statusBar"       状态栏        1=显示 0=隐藏
  *     "scriptDialogs"   alert/confirm 1=允许 0=禁止
+ *     "apiLog"          诊断日志      0=关闭 1=精简(默认,不记参数内容) 2=含参数预览
  *
  * SW_SetConfig(json)：批量设置 + 自定义 UA，需在 SW_Init 之前调用。
  *   JSON 字段同上，另加 "userAgent": "自定义UA字符串"。
  */
 BRIDGE_API void BRIDGE_CALL SW_SetOption(const char* nameGbk, int value);
 BRIDGE_API void BRIDGE_CALL SW_SetConfig(const char* configJsonGbk);
+
+/* ---------- 开发 / 发布模式 ----------
+ * 建议在 SW_Init 之前调用一次，一行切换整套安全策略。
+ *
+ *   SW_SetDevMode(1)  开发态：不做任何限制
+ *   SW_SetDevMode(0)  发布态：
+ *        · SW_SetDebugPort 直接失效，且已追加的调试参数会被剔除
+ *        · 禁用开发者工具（F12 / 右键"检查"）
+ *        · 禁用浏览器快捷键（防 Ctrl+Shift+I 绕过）
+ *        · 诊断日志降为精简，参数内容（账号密码等）不落盘
+ *
+ * 不调用本函数时保持原有行为，向后兼容。
+ */
+BRIDGE_API void BRIDGE_CALL SW_SetDevMode(int enable);
 
 /* ---------- 环境级配置（必须在 SW_Init 之前调用） ----------
  * 这些选项在 WebView2 环境创建后无法更改，务必在 SW_Init 前设置。
