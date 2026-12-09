@@ -40,13 +40,15 @@
 #define WM_APP_FLUSH_CALLBACK  (WM_APP + 2)
 #define WM_APP_APPLY_CONFIG    (WM_APP + 3)
 #define WM_APP_RUN_UI          (WM_APP + 4)
+#define WM_APP_WINDOW_CMD      (WM_APP + 5)
 
 /* 版本号：主*10000 + 次*100 + 修，易语言侧可用 SW_GetVersion() 确认加载的是哪一版
    4.0.0 = 400（分片传输 / 前端超时 / 线程安全导出 / Shutdown 等待）
    4.0.1 = 401（日志脱敏 + SW_SetDevMode 发布加固）
    4.0.2 = 402（.wvpk 资源包：内存加载，源码不落地）
-   4.0.3 = 403（.wvpk v2 加密包：RC4 解密后按 v1 解析，兼容旧明文包） */
-#define BRIDGE_VERSION 403
+   4.0.3 = 403（.wvpk v2 加密包：RC4 解密后按 v1 解析，兼容旧明文包）
+   4.1.0 = 410（内置标题栏：图标/标题/最小化/最大化/关闭/拖拽，网页零改动） */
+#define BRIDGE_VERSION 410
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -63,6 +65,47 @@ static ICoreWebView2* g_webview = nullptr;
 static EventRegistrationToken g_msgToken;
 static ApiDispatcher g_dispatcher = nullptr;
 static std::wstring g_diagDir;          /* 诊断日志目录（SW_Init 里设置） */
+
+/* ---------------- 内置标题栏（v4.1） ----------------
+   参考 JadeView 的 custom titlebar 思路：宿主窗口去掉系统标题栏，
+   DLL 在客户区顶部画一条原生自绘标题栏，WebView2 的 Bounds 自动下移。
+   网页完全不用写标题栏代码，也不存在"页面还没加载完标题栏就没了"的问题。 */
+struct TitleBarCfg {
+    int  height = 36;          /* 逻辑像素，按窗口 DPI 自动缩放 */
+    int  btnWidth = 46;
+    int  iconSize = 18;
+    int  fontSize = 13;
+    int  padLeft = 12;
+    bool showMin = true;
+    bool showMax = true;
+    bool showClose = true;
+    COLORREF bg = RGB(246, 246, 247);
+    COLORREF fg = RGB(38, 38, 40);
+    COLORREF hover = RGB(226, 227, 230);
+    COLORREF closeHover = RGB(232, 17, 35);
+    COLORREF border = RGB(214, 215, 219);
+    std::wstring font = L"Microsoft YaHei UI";
+};
+static TitleBarCfg  g_tbCfg;
+static HWND         g_tbWnd = nullptr;
+static HICON        g_tbIcon = nullptr;
+static std::wstring g_tbTitle;
+static bool         g_tbEnabled = false;
+static int          g_tbHot = -1;        /* 0=min 1=max 2=close */
+static int          g_tbPressed = -1;
+static WNDPROC      g_oldHostProc = nullptr;
+static int          g_tbDpi = 96;
+static HWND         g_rootWnd = nullptr;   /* 真正的顶层窗口：g_hostWnd 可能只是画板 */
+
+/* 易语言常把"画板"句柄传给 SW_Init，窗口命令必须作用于顶层窗口，
+   否则 ShowWindow / WM_CLOSE / HTCAPTION 拖拽全部无效。 */
+static HWND TbRoot() { return g_rootWnd ? g_rootWnd : g_hostWnd; }
+
+static void UpdateLayout(HWND host);               /* 前置声明 */
+static void PostWindowCommand(int cmd);            /* 前置声明 */
+static void DoWindowCommand(int cmd);              /* 前置声明 */
+static int  TbScale(int v);                       /* 前置声明 */
+
 
 /* API 分发诊断日志：把前端报文解析出的字段落到 sw_api_log.txt，
    出问题时可据此判断是解析错、还是易语言侧接收错。内容为 UTF-8。
@@ -682,10 +725,16 @@ static void HandleWebMessage(const std::string& json) {
     } else if (type == "chunk") {
         HandleChunkMsg(json);
     } else if (type == "window") {
+        /* 窗口命令统一投递到 UI 线程执行，避免 WebMessage 回调里
+           直接进入系统模态拖拽循环 / 同步销毁父窗口。 */
         std::string action = JsonGetString(json, "action");
-        if (action == "close") SendMessage(g_hostWnd, WM_CLOSE, 0, 0);
-        else if (action == "minimize") ShowWindow(g_hostWnd, SW_MINIMIZE);
-        else if (action == "maximize") ShowWindow(g_hostWnd, IsZoomed(g_hostWnd) ? SW_RESTORE : SW_MAXIMIZE);
+        int cmd = -1;
+        if      (action == "minimize") cmd = 0;
+        else if (action == "maximize") cmd = 1;
+        else if (action == "close")    cmd = 2;
+        else if (action == "restore")  cmd = 3;
+        else if (action == "drag")     cmd = 4;
+        if (cmd >= 0) PostWindowCommand(cmd);
     }
 }
 
@@ -735,8 +784,329 @@ static void PostCallbackToWebView(const CbTask& t) {
     }
 }
 
+/* ============================================================
+ * 内置标题栏实现（v4.1）
+ *   · 原生自绘子窗口，放在宿主窗口客户区顶部
+ *   · 图标 / 标题文字 / 最小化 / 最大化(还原) / 关闭
+ *   · 空白处拖拽移动窗口、双击切换最大化
+ *   · 宿主窗口自动去掉系统标题栏，WebView2 Bounds 自动下移
+ * ============================================================ */
+#define TB_CLASS L"WebView2BridgeTitleBar"
+
+static int TbScale(int v) { return MulDiv(v, g_tbDpi, 96); }
+
+static int GetWindowDpiSafe(HWND h) {
+    typedef UINT (WINAPI *Fn)(HWND);
+    static Fn fn = reinterpret_cast<Fn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    UINT d = fn ? fn(h) : 96;
+    return d ? (int)d : 96;
+}
+
+static int HexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static bool ParseHex2(const char* p, unsigned& v) {
+    int a = HexVal(p[0]), b = HexVal(p[1]);
+    if (a < 0 || b < 0) return false;
+    v = (unsigned)(a * 16 + b);
+    return true;
+}
+/* 支持 "#RRGGBB" 与 "#RGB"，纯手写解析，不依赖 sscanf_s */
+static COLORREF ParseColor(const std::string& s, COLORREF def) {
+    if (s.empty() || s[0] != '#') return def;
+    unsigned r = 0, g = 0, b = 0;
+    if (s.size() >= 7) {
+        if (!ParseHex2(s.c_str() + 1, r) ||
+            !ParseHex2(s.c_str() + 3, g) ||
+            !ParseHex2(s.c_str() + 5, b)) return def;
+    } else if (s.size() >= 4) {
+        int a = HexVal(s[1]), c = HexVal(s[2]), d = HexVal(s[3]);
+        if (a < 0 || c < 0 || d < 0) return def;
+        r = (unsigned)a * 17; g = (unsigned)c * 17; b = (unsigned)d * 17;
+    } else return def;
+    return RGB(r, g, b);
+}
+
+/* cmd: 0=minimize 1=maximize/restore 2=close 3=restore 4=drag */
+static void DoWindowCommand(int cmd) {
+    HWND root = TbRoot();
+    if (!root || !IsWindow(root)) return;
+    if      (cmd == 0) ShowWindow(root, SW_MINIMIZE);
+    else if (cmd == 1) ShowWindow(root, IsZoomed(root) ? SW_RESTORE : SW_MAXIMIZE);
+    else if (cmd == 2) PostMessage(root, WM_CLOSE, 0, 0);
+    else if (cmd == 3) ShowWindow(root, SW_RESTORE);
+    else if (cmd == 4) {
+        ReleaseCapture();
+        SendMessage(root, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    }
+    if (g_tbWnd && IsWindow(g_tbWnd)) InvalidateRect(g_tbWnd, nullptr, FALSE);
+}
+
+static void PostWindowCommand(int cmd) {
+    if (g_msgWnd) PostMessage(g_msgWnd, WM_APP_WINDOW_CMD, (WPARAM)cmd, 0);
+    else DoWindowCommand(cmd);
+}
+
+/* 三个按钮从右到左依次为 close(2) / max(1) / min(0) */
+static RECT TbButtonRect(int cmd, int W, int H) {
+    int bw = TbScale(g_tbCfg.btnWidth);
+    int x = W;
+    for (int c = 2; c >= 0; --c) {
+        bool show = (c == 0) ? g_tbCfg.showMin
+                  : (c == 1) ? g_tbCfg.showMax : g_tbCfg.showClose;
+        if (!show) continue;
+        x -= bw;
+        if (c == cmd) { RECT r = { x, 0, x + bw, H }; return r; }
+    }
+    RECT empty = { 0, 0, 0, 0 };
+    return empty;
+}
+static int TbHit(int x, int y, int W, int H) {
+    for (int c = 0; c < 3; ++c) {
+        RECT r = TbButtonRect(c, W, H);
+        if (r.right > r.left && x >= r.left && x < r.right && y >= 0 && y < H) return c;
+    }
+    return -1;
+}
+static int TbButtonsLeft(int W) {
+    int left = W;
+    for (int c = 0; c < 3; ++c) {
+        RECT r = TbButtonRect(c, W, 1);
+        if (r.right > r.left && r.left < left) left = r.left;
+    }
+    return left;
+}
+
+static void DrawBtnGlyph(HDC dc, int cmd, int cx, int cy, COLORREF color, bool zoomed) {
+    int penW = TbScale(1); if (penW < 1) penW = 1;
+    HPEN pen = CreatePen(PS_SOLID, penW, color);
+    HPEN oldPen = (HPEN)SelectObject(dc, pen);
+    int s = TbScale(5), d = TbScale(3);
+    if (cmd == 0) {                       /* 最小化：横线 */
+        MoveToEx(dc, cx - s, cy, nullptr); LineTo(dc, cx + s, cy);
+    } else if (cmd == 1) {                /* 最大化：方框；已最大化：两个叠框 */
+        if (zoomed) {
+            Rectangle(dc, cx - s + d, cy - s - d, cx + s + d - d, cy + s - d);
+            Rectangle(dc, cx - s - d, cy - s + d, cx + s - d, cy + s + d);
+        } else {
+            Rectangle(dc, cx - s, cy - s, cx + s, cy + s);
+        }
+    } else {                              /* 关闭：X */
+        MoveToEx(dc, cx - s, cy - s, nullptr); LineTo(dc, cx + s, cy + s);
+        MoveToEx(dc, cx + s, cy - s, nullptr); LineTo(dc, cx - s, cy + s);
+    }
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+static void TbPaint(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc; GetClientRect(h, &rc);
+    int W = rc.right, H = rc.bottom;
+    if (W <= 0 || H <= 0) { EndPaint(h, &ps); return; }
+
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bm = CreateCompatibleBitmap(dc, W, H);
+    HBITMAP oldBm = (HBITMAP)SelectObject(mem, bm);
+
+    HBRUSH bg = CreateSolidBrush(g_tbCfg.bg);
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+
+    /* 按钮 hover / 按下背景 */
+    for (int c = 0; c < 3; ++c) {
+        RECT r = TbButtonRect(c, W, H);
+        if (r.right <= r.left) continue;
+        if (c == g_tbHot || c == g_tbPressed) {
+            COLORREF col = (c == 2) ? g_tbCfg.closeHover : g_tbCfg.hover;
+            HBRUSH hb = CreateSolidBrush(col);
+            FillRect(mem, &r, hb);
+            DeleteObject(hb);
+        }
+    }
+
+    /* 左侧图标 + 标题文字 */
+    int pad = TbScale(g_tbCfg.padLeft);
+    int isz = TbScale(g_tbCfg.iconSize);
+    int textLeft = pad;
+    if (g_tbIcon) {
+        DrawIconEx(mem, pad, (H - isz) / 2, g_tbIcon, isz, isz, 0, nullptr, DI_NORMAL | DI_COMPAT);
+        textLeft = pad + isz + TbScale(10);
+    }
+    HFONT font = CreateFontW(-TbScale(g_tbCfg.fontSize), 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, g_tbCfg.font.c_str());
+    HFONT oldFont = (HFONT)SelectObject(mem, font);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, g_tbCfg.fg);
+    RECT tr = { textLeft, 0, TbButtonsLeft(W) - TbScale(8), H };
+    if (tr.right < tr.left) tr.right = tr.left;
+    DrawTextW(mem, g_tbTitle.c_str(), -1, &tr,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(mem, oldFont);
+    DeleteObject(font);
+
+    /* 按钮图标（空心矩形/线条，先切 NULL_BRUSH 防止白底方块） */
+    HBRUSH nullBr = (HBRUSH)GetStockObject(NULL_BRUSH);
+    HBRUSH oldBr = (HBRUSH)SelectObject(mem, nullBr);
+    bool zoomed = IsZoomed(TbRoot()) ? true : false;
+    for (int c = 0; c < 3; ++c) {
+        RECT r = TbButtonRect(c, W, H);
+        if (r.right <= r.left) continue;
+        bool active = (c == g_tbHot || c == g_tbPressed);
+        COLORREF col = (c == 2 && active) ? RGB(255, 255, 255) : g_tbCfg.fg;
+        DrawBtnGlyph(mem, c, (r.left + r.right) / 2, (r.top + r.bottom) / 2, col, zoomed);
+    }
+    SelectObject(mem, oldBr);
+
+    /* 底部分隔线 */
+    RECT line = { 0, H - 1, W, H };
+    HBRUSH lb = CreateSolidBrush(g_tbCfg.border);
+    FillRect(mem, &line, lb);
+    DeleteObject(lb);
+
+    BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBm);
+    DeleteObject(bm);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+static LRESULT CALLBACK TitleBarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    int x = (int)(short)LOWORD(l), y = (int)(short)HIWORD(l);
+    RECT rc; GetClientRect(h, &rc);
+    switch (m) {
+    case WM_PAINT:        TbPaint(h); return 0;
+    case WM_ERASEBKGND:   return 1;                 /* 双缓冲，禁止擦除闪烁 */
+    case WM_SIZE:         InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_LBUTTONDOWN: {
+        int c = TbHit(x, y, rc.right, rc.bottom);
+        g_tbPressed = c;
+        if (c < 0) {
+            /* 空白处按下 = 拖动整个窗口（系统接管模态移动循环） */
+            ReleaseCapture();
+            SendMessage(TbRoot(), WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        } else {
+            SetCapture(h);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        int c = TbHit(x, y, rc.right, rc.bottom);
+        if (g_tbPressed >= 0 && c == g_tbPressed) DoWindowCommand(c);
+        g_tbPressed = -1;
+        ReleaseCapture();
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK:
+        if (TbHit(x, y, rc.right, rc.bottom) < 0) DoWindowCommand(1);
+        return 0;
+    case WM_MOUSEMOVE: {
+        int c = TbHit(x, y, rc.right, rc.bottom);
+        if (c != g_tbHot) { g_tbHot = c; InvalidateRect(h, nullptr, FALSE); }
+        TRACKMOUSEEVENT tme = {};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = h;
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_tbHot = -1;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_SETCURSOR:
+        SetCursor(LoadCursor(nullptr, IDC_ARROW));
+        return TRUE;
+    }
+    return DefWindowProc(h, m, w, l);
+}
+
+/* 宿主窗口尺寸/DPI 变化时自动重排：标题栏占顶部，WebView 占剩余区域 */
+static void UpdateLayout(HWND host) {
+    if (!host || !IsWindow(host)) return;
+    RECT rc = {}; GetClientRect(host, &rc);
+    int W = rc.right - rc.left, H = rc.bottom - rc.top;
+    int h = TbScale(g_tbCfg.height);
+    if (g_tbEnabled && g_tbWnd && IsWindow(g_tbWnd))
+        MoveWindow(g_tbWnd, 0, 0, W, h, TRUE);
+    if (g_controller) {
+        RECT b;
+        b.left = 0; b.top = g_tbEnabled ? h : 0;
+        b.right = W; b.bottom = H;
+        if (b.bottom < b.top) b.bottom = b.top;
+        g_controller->put_Bounds(b);
+    }
+}
+
+static LRESULT CALLBACK HostSubclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SIZE || m == WM_DPICHANGED || m == WM_WINDOWPOSCHANGED) {
+        if (m == WM_DPICHANGED) {
+            g_tbDpi = (int)HIWORD(w);
+            if (g_tbDpi <= 0) g_tbDpi = 96;
+        }
+        LRESULT r = CallWindowProc(g_oldHostProc, h, m, w, l);
+        UpdateLayout(h);
+        return r;
+    }
+    if (m == WM_NCDESTROY) {
+        WNDPROC old = g_oldHostProc;
+        if (old) {
+            SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)old);
+            g_oldHostProc = nullptr;
+        }
+        return CallWindowProc(old ? old : DefWindowProcW, h, m, w, l);
+    }
+    return CallWindowProc(g_oldHostProc, h, m, w, l);
+}
+
+/* 去掉系统标题栏（保留 WS_THICKFRAME，窗口边缘仍可拉伸） */
+static void MakeBorderless(HWND h) {
+    LONG_PTR s = GetWindowLongPtrW(h, GWL_STYLE);
+    s &= ~(WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+    SetWindowLongPtrW(h, GWL_STYLE, s);
+    SetWindowPos(h, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+}
+
+static bool CreateTitleBar(HWND host) {
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = TitleBarProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = TB_CLASS;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+
+    RECT rc = {}; GetClientRect(host, &rc);
+    int h = TbScale(g_tbCfg.height);
+    g_tbWnd = CreateWindowExW(0, TB_CLASS, L"",
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        0, 0, rc.right, h, host, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_tbWnd) return false;
+
+    if (g_oldHostProc == nullptr) {
+        g_oldHostProc = (WNDPROC)GetWindowLongPtrW(host, GWLP_WNDPROC);
+        SetWindowLongPtrW(host, GWLP_WNDPROC, (LONG_PTR)HostSubclassProc);
+    }
+    UpdateLayout(host);
+    return true;
+}
+
 /* ---------------- 隐藏消息窗口：保证 UI 线程执行 ---------------- */
 static LRESULT CALLBACK MsgWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_APP_WINDOW_CMD) {
+        DoWindowCommand((int)w);       /* 窗口命令统一在 UI 线程执行 */
+        return 0;
+    }
     if (m == WM_APP_APPLY_CONFIG) {
         ApplyConfigToWebView();
         return 0;
@@ -924,9 +1294,12 @@ public:
             WebMessageHandler* h = new WebMessageHandler();
             g_webview->add_WebMessageReceived(h, &g_msgToken);
             h->Release();
-            RECT rc = {};
-            GetClientRect(g_hostWnd, &rc);
-            g_controller->put_Bounds(rc);
+            /* v4.1：启用内置标题栏时，Bounds 自动从标题栏下方开始 */
+            UpdateLayout(g_hostWnd);
+            /* WebView2 的子窗口是异步创建的，可能压在标题栏上面，这里提到最顶层 */
+            if (g_tbEnabled && g_tbWnd && IsWindow(g_tbWnd))
+                SetWindowPos(g_tbWnd, HWND_TOP, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             ApplyConfigToWebView();
 
             /* 已加载资源包：把 app.local 的请求全部交给内存包处理。
@@ -1091,6 +1464,30 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
     }
     if (!CreateMsgWindow()) return 0;
 
+    /* 无论是否启用内置标题栏，都先找出真正的顶层窗口：
+       易语言常把"画板"句柄传给 SW_Init，窗口命令（最小化/关闭/拖拽）
+       必须打在顶层窗口上才有效。 */
+    g_rootWnd = GetAncestor(hostWnd, GA_ROOT);
+    if (!g_rootWnd) g_rootWnd = hostWnd;
+
+    /* v4.1 内置标题栏：在创建 WebView2 环境之前把宿主窗口改为无边框并建好
+       标题栏子窗口，Controller 完成时 UpdateLayout 才知道要下移多少。 */
+    if (g_tbEnabled) {
+        HWND root = TbRoot();
+        g_tbDpi = GetWindowDpiSafe(root);
+        if (g_tbTitle.empty()) {
+            wchar_t buf[512] = {};
+            GetWindowTextW(root, buf, 512);
+            g_tbTitle = buf;
+        }
+        if (!g_tbIcon) {
+            HICON h = (HICON)SendMessage(root, WM_GETICON, ICON_SMALL, 0);
+            if (h) g_tbIcon = CopyIcon(h);   /* 复制一份，避免宿主释放后成野图标 */
+        }
+        MakeBorderless(root);
+        CreateTitleBar(hostWnd);   /* 标题栏与 WebView 同为画板子窗口，坐标系一致 */
+    }
+
     /* 发布态兜底：把误加的调试参数从启动参数里剔除 */
     if (g_devMode.load() == 0) {
         std::lock_guard<std::mutex> lock(g_browserArgsMutex);
@@ -1196,6 +1593,9 @@ BRIDGE_API void BRIDGE_CALL SW_Resize(int x, int y, int width, int height) {
     UiCmd c;
     c.kind = UI_RESIZE;
     c.rc.left = x; c.rc.top = y; c.rc.right = x + width; c.rc.bottom = y + height;
+    /* 启用内置标题栏时，易语言仍按"整个客户区"传 (0,0,宽,高) 即可，
+       DLL 自动把上边界下移一个标题栏高度，旧代码不用改。 */
+    if (g_tbEnabled) c.rc.top += TbScale(g_tbCfg.height);
     PostUiCmd(std::move(c));
 }
 
@@ -1344,8 +1744,92 @@ BRIDGE_API void BRIDGE_CALL SW_SetBrowserArgs(const char* extraArgsGbk) {
     AppendBrowserArg(Utf8ToWide(GbkToUtf8(extraArgsGbk)));
 }
 
+/* ============================================================
+ * v4.1 内置标题栏导出（前 4 个必须在 SW_Init 之前调用）
+ *
+ *   SW_EnableTitleBar(1)             启用内置标题栏（自动去掉系统标题栏）
+ *   SW_SetTitle("应用名称")          设置标题文字（同时改任务栏窗口标题）
+ *   SW_SetTitleIcon("D:\\app\\a.ico") 设置标题栏图标（同时改任务栏图标）
+ *   SW_SetTitleBarStyle(json)        设置高度/颜色/字体/按钮显隐
+ *   SW_WindowCommand("minimize")     易语言侧主动发窗口命令（可在任何时候调用）
+ * ============================================================ */
+
+BRIDGE_API void BRIDGE_CALL SW_EnableTitleBar(int enable) {
+    g_tbEnabled = enable != 0;
+}
+
+BRIDGE_API void BRIDGE_CALL SW_SetTitle(const char* titleGbk) {
+    if (!titleGbk) return;
+    g_tbTitle = Utf8ToWide(GbkToUtf8(titleGbk));
+    HWND root = TbRoot();
+    if (root && IsWindow(root)) SetWindowTextW(root, g_tbTitle.c_str());
+    if (g_tbWnd && IsWindow(g_tbWnd)) InvalidateRect(g_tbWnd, nullptr, FALSE);
+}
+
+BRIDGE_API void BRIDGE_CALL SW_SetTitleIcon(const char* icoPathGbk) {
+    if (!icoPathGbk || !icoPathGbk[0]) return;
+    std::wstring p = Utf8ToWide(GbkToUtf8(icoPathGbk));
+    HICON ico = (HICON)LoadImageW(nullptr, p.c_str(), IMAGE_ICON, 0, 0,
+        LR_LOADFROMFILE | LR_DEFAULTSIZE);
+    if (!ico) return;
+    if (g_tbIcon) DestroyIcon(g_tbIcon);
+    g_tbIcon = ico;
+    HWND root = TbRoot();
+    if (root && IsWindow(root)) {
+        SendMessage(root, WM_SETICON, ICON_SMALL, (LPARAM)ico);
+        SendMessage(root, WM_SETICON, ICON_BIG,   (LPARAM)ico);
+    }
+    if (g_tbWnd && IsWindow(g_tbWnd)) InvalidateRect(g_tbWnd, nullptr, FALSE);
+}
+
+BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* jsonGbk) {
+    if (!jsonGbk || !jsonGbk[0]) return;
+    std::string j = GbkToUtf8(jsonGbk);
+    int v;
+    v = JsonGetInt(j, "height");   if (v >= 20 && v <= 80) g_tbCfg.height = v;
+    v = JsonGetInt(j, "btnWidth"); if (v >= 24 && v <= 80) g_tbCfg.btnWidth = v;
+    v = JsonGetInt(j, "iconSize"); if (v >= 8  && v <= 64) g_tbCfg.iconSize = v;
+    v = JsonGetInt(j, "fontSize"); if (v >= 8  && v <= 32) g_tbCfg.fontSize = v;
+    v = JsonGetInt(j, "padLeft");  if (v >= 0  && v <= 64) g_tbCfg.padLeft = v;
+    g_tbCfg.showMin   = JsonGetBool(j, "showMin",   g_tbCfg.showMin ? 1 : 0) != 0;
+    g_tbCfg.showMax   = JsonGetBool(j, "showMax",   g_tbCfg.showMax ? 1 : 0) != 0;
+    g_tbCfg.showClose = JsonGetBool(j, "showClose", g_tbCfg.showClose ? 1 : 0) != 0;
+    std::string c;
+    c = JsonGetString(j, "bg");         if (!c.empty()) g_tbCfg.bg = ParseColor(c, g_tbCfg.bg);
+    c = JsonGetString(j, "fg");         if (!c.empty()) g_tbCfg.fg = ParseColor(c, g_tbCfg.fg);
+    c = JsonGetString(j, "hover");      if (!c.empty()) g_tbCfg.hover = ParseColor(c, g_tbCfg.hover);
+    c = JsonGetString(j, "closeHover"); if (!c.empty()) g_tbCfg.closeHover = ParseColor(c, g_tbCfg.closeHover);
+    c = JsonGetString(j, "border");     if (!c.empty()) g_tbCfg.border = ParseColor(c, g_tbCfg.border);
+    c = JsonGetString(j, "font");       if (!c.empty()) g_tbCfg.font = Utf8ToWide(c);
+    if (g_tbWnd && IsWindow(g_tbWnd)) {
+        UpdateLayout(g_hostWnd);
+        InvalidateRect(g_tbWnd, nullptr, FALSE);
+    }
+}
+
+/* 易语言侧主动触发：minimize / maximize / restore / close / drag（不区分大小写） */
+BRIDGE_API void BRIDGE_CALL SW_WindowCommand(const char* actionGbk) {
+    if (!actionGbk || !actionGbk[0]) return;
+    std::string a = GbkToUtf8(actionGbk);
+    for (auto& ch : a) if (ch >= 'A' && ch <= 'Z') ch += 32;
+    int cmd = -1;
+    if      (a == "minimize" || a == "min") cmd = 0;
+    else if (a == "maximize" || a == "max") cmd = 1;
+    else if (a == "close")                  cmd = 2;
+    else if (a == "restore")                cmd = 3;
+    else if (a == "drag")                   cmd = 4;
+    if (cmd >= 0) PostWindowCommand(cmd);
+}
+
 BRIDGE_API void BRIDGE_CALL SW_Shutdown() {
     g_ready = false;
+
+    /* v4.1：先恢复宿主窗口原 WndProc 并销毁标题栏，避免 DLL 卸载后残留钩子 */
+    if (g_hostWnd && g_oldHostProc && IsWindow(g_hostWnd))
+        SetWindowLongPtrW(g_hostWnd, GWLP_WNDPROC, (LONG_PTR)g_oldHostProc);
+    g_oldHostProc = nullptr;
+    if (g_tbWnd) { if (IsWindow(g_tbWnd)) DestroyWindow(g_tbWnd); g_tbWnd = nullptr; }
+    if (g_tbIcon) { DestroyIcon(g_tbIcon); g_tbIcon = nullptr; }
 
     /* 先停止派发，再等队列消化完，避免释放 COM 对象时还有回调在跑（悬垂崩溃）。
        若在 UI 线程调用，等待会阻塞派发本身，因此直接丢弃未处理任务。 */

@@ -140,5 +140,27 @@ BRIDGE_API void BRIDGE_CALL SW_SetDebugPort(int port);
 BRIDGE_API void BRIDGE_CALL SW_SetProxy(const char* proxyUrlGbk);
 BRIDGE_API void BRIDGE_CALL SW_SetBrowserArgs(const char* extraArgsGbk);
 
+/* ---------- v4.1 内置标题栏（参考 JadeView custom titlebar） ----------
+ * 启用后 DLL 自动去掉宿主窗口的系统标题栏，在客户区顶部画一条原生标题栏：
+ * 左侧图标 + 标题文字，右侧 最小化 / 最大化(还原) / 关闭，
+ * 空白处可拖拽移动窗口，双击切换最大化。WebView2 自动占据剩余区域，
+ * 网页端一行代码都不用写；窗口尺寸变化由 DLL 自动托管。
+ *
+ * 调用顺序（都在 SW_Init 之前，前 3 个可按任意顺序，Enable 必填）：
+ *   SW_EnableTitleBar(1);
+ *   SW_SetTitle("我的应用");
+ *   SW_SetTitleIcon("D:\\app\\logo.ico");
+ *   SW_SetTitleBarStyle("{\"height\":36,\"bg\":\"#202124\",\"fg\":\"#E8EAED\"}");
+ *   SW_Init(...);
+ *
+ * SW_WindowCommand 可在任何时候调用，易语言侧也能主动发窗口命令：
+ *   "minimize" / "maximize" / "restore" / "close" / "drag"
+ */
+BRIDGE_API void BRIDGE_CALL SW_EnableTitleBar(int enable);
+BRIDGE_API void BRIDGE_CALL SW_SetTitle(const char* titleGbk);
+BRIDGE_API void BRIDGE_CALL SW_SetTitleIcon(const char* icoPathGbk);
+BRIDGE_API void BRIDGE_CALL SW_SetTitleBarStyle(const char* styleJsonGbk);
+BRIDGE_API void BRIDGE_CALL SW_WindowCommand(const char* actionGbk);
+
 /* 释放资源 */
 BRIDGE_API void BRIDGE_CALL SW_Shutdown();

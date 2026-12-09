@@ -21,3 +21,8 @@ EXPORTS
     SW_LoadPackFromMemory = _SW_LoadPackFromMemory@8  @18
     SW_PackReady      = _SW_PackReady@0       @19
     SW_SetPackKey     = _SW_SetPackKey@4      @20
+    SW_EnableTitleBar = _SW_EnableTitleBar@4  @21
+    SW_SetTitle       = _SW_SetTitle@4        @22
+    SW_SetTitleIcon   = _SW_SetTitleIcon@4    @23
+    SW_SetTitleBarStyle = _SW_SetTitleBarStyle@4 @24
+    SW_WindowCommand  = _SW_WindowCommand@4   @25
