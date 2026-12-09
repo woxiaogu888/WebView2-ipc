@@ -39,8 +39,10 @@
 #define WM_APP_APPLY_CONFIG    (WM_APP + 3)
 #define WM_APP_RUN_UI          (WM_APP + 4)
 
-/* 版本号：主*10000 + 次*100 + 修，易语言侧可用 SW_GetVersion() 确认加载的是哪一版 */
-#define BRIDGE_VERSION 400
+/* 版本号：主*10000 + 次*100 + 修，易语言侧可用 SW_GetVersion() 确认加载的是哪一版
+   4.0.0 = 400（分片传输 / 前端超时 / 线程安全导出 / Shutdown 等待）
+   4.0.1 = 401（日志脱敏 + SW_SetDevMode 发布加固） */
+#define BRIDGE_VERSION 401
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -59,8 +61,16 @@ static ApiDispatcher g_dispatcher = nullptr;
 static std::wstring g_diagDir;          /* 诊断日志目录（SW_Init 里设置） */
 
 /* API 分发诊断日志：把前端报文解析出的字段落到 sw_api_log.txt，
-   出问题时可据此判断是解析错、还是易语言侧接收错。内容为 UTF-8。 */
+   出问题时可据此判断是解析错、还是易语言侧接收错。内容为 UTF-8。
+
+   级别（SW_SetOption("apiLog", n)）：
+     0 = 关闭，一个字节都不写
+     1 = 精简（默认）：只记 接口名 / 回调名 / callId / 参数大小 —— 不含参数内容
+     2 = 详细：额外记参数前 200 字节（排查用，若含密码会明文落盘，慎用） */
+static std::atomic<int> g_apiLogLevel{ 1 };
+
 static void ApiLog(const std::string& line) {
+    if (g_apiLogLevel.load() <= 0) return;
     if (g_diagDir.empty()) return;
     std::wstring p = g_diagDir + L"\\sw_api_log.txt";
     FILE* f = _wfopen(p.c_str(), L"ab");
@@ -68,6 +78,11 @@ static void ApiLog(const std::string& line) {
 }
 static std::atomic<int> g_sessionId{ 1 };
 static std::atomic<bool> g_ready{ false };
+
+/* 开发/发布模式：-1 = 未设置（保持默认，向后兼容）
+                    0 = 发布态（调试端口失效、开发者工具与快捷键禁用、日志精简）
+                    1 = 开发态（全部放开，由调用方按需开启） */
+static std::atomic<int> g_devMode{ -1 };
 
 /* ---------------- 启动配置 ----------------
    默认：允许右键、允许开发者工具、允许缩放、显示状态栏、允许脚本弹窗
@@ -95,6 +110,31 @@ static void AppendBrowserArg(const std::wstring& arg) {
     std::lock_guard<std::mutex> lock(g_browserArgsMutex);
     if (!g_browserArgs.empty()) g_browserArgs += L" ";
     g_browserArgs += arg;
+}
+
+/* 发布态下剔除调试相关参数：即便误调了 SW_SetDebugPort，
+   也不会真的在客户机上开出一个可被任意程序连接的调试端口。 */
+static std::wstring StripDebugArgs(const std::wstring& in) {
+    std::wstring out;
+    size_t i = 0;
+    while (i < in.size()) {
+        while (i < in.size() && in[i] == L' ') ++i;
+        size_t j = i;
+        while (j < in.size() && in[j] != L' ') ++j;
+        if (j > i) {
+            std::wstring tok = in.substr(i, j - i);
+            const bool isDebug =
+                tok.rfind(L"--remote-debugging-port=", 0) == 0 ||
+                tok.rfind(L"--remote-allow-origins=", 0) == 0 ||
+                tok.rfind(L"--remote-debugging-pipe", 0) == 0;
+            if (!isDebug) {
+                if (!out.empty()) out += L' ';
+                out += tok;
+            }
+        }
+        i = j;
+    }
+    return out;
 }
 
 struct ApiTask {
@@ -304,20 +344,24 @@ static std::string JsonEscape(const std::string& s) {
 
 /* ---------------- 前端消息分发 ---------------- */
 static void DispatchApiTask(ApiTask&& t) {
-    /* 日志只记前 200 字节预览：大消息（分片拼装后可达数 MB）若全量写入，
-       单次运行就能把 sw_api_log.txt 撑到十几 MB。 */
-    std::string preview;
-    if (t.paramsJson.size() > 200) {
-        size_t cut = 200;
-        /* 回退到 UTF-8 字符边界，避免日志里出现半个汉字 */
-        while (cut > 0 && ((unsigned char)t.paramsJson[cut] & 0xC0) == 0x80) --cut;
-        preview = t.paramsJson.substr(0, cut) + "...";
-    } else {
-        preview = t.paramsJson;
+    /* 日志分级：默认只记接口名与大小，参数内容不落盘（避免账号密码进日志）。
+       调 SW_SetOption("apiLog", 2) 才会附带 200 字节预览用于排查。 */
+    const int lvl = g_apiLogLevel.load();
+    if (lvl > 0) {
+        std::string line = "e2h api callId=" + std::to_string(t.contextId) +
+            " name=[" + t.apiName + "] callback=[" + t.callbackName +
+            "] size=" + std::to_string(t.paramsJson.size());
+        if (lvl >= 2 && !t.paramsJson.empty()) {
+            size_t cut = (std::min)((size_t)200, t.paramsJson.size());
+            /* 回退到 UTF-8 字符边界，避免日志里出现半个汉字 */
+            while (cut > 0 && cut < t.paramsJson.size() &&
+                   ((unsigned char)t.paramsJson[cut] & 0xC0) == 0x80) --cut;
+            line += " params=[" + t.paramsJson.substr(0, cut);
+            if (cut < t.paramsJson.size()) line += "...";
+            line += "]";
+        }
+        ApiLog(line);
     }
-    ApiLog("e2h api callId=" + std::to_string(t.contextId) +
-           " name=[" + t.apiName + "] callback=[" + t.callbackName +
-           "] params=[" + preview + "] size=" + std::to_string(t.paramsJson.size()));
     {
         std::lock_guard<std::mutex> lock(g_apiMutex);
         g_apiQueue.push_back(std::move(t));
@@ -737,11 +781,19 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
         std::wstring logp = udf + L"\\sw_com_log.txt";
         FILE* f = _wfopen(logp.c_str(), L"w");   /* 清空旧日志 */
         if (f) fclose(f);
-        std::wstring aplog = udf + L"\\sw_api_log.txt";
-        FILE* f2 = _wfopen(aplog.c_str(), L"w"); /* 清空旧 API 日志 */
-        if (f2) fclose(f2);
+        if (g_apiLogLevel.load() > 0) {
+            std::wstring aplog = udf + L"\\sw_api_log.txt";
+            FILE* f2 = _wfopen(aplog.c_str(), L"w"); /* 清空旧 API 日志 */
+            if (f2) fclose(f2);
+        }
     }
     if (!CreateMsgWindow()) return 0;
+
+    /* 发布态兜底：把误加的调试参数从启动参数里剔除 */
+    if (g_devMode.load() == 0) {
+        std::lock_guard<std::mutex> lock(g_browserArgsMutex);
+        g_browserArgs = StripDebugArgs(g_browserArgs);
+    }
 
     /* 环境级参数（调试端口/代理/自定义参数）必须在创建环境时传入。
        新版 WebView2 忽略环境变量，改用 ICoreWebView2EnvironmentOptions 显式传参。
@@ -750,6 +802,8 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
         std::lock_guard<std::mutex> lock(g_browserArgsMutex);
         if (!g_browserArgs.empty())
             SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", g_browserArgs.c_str());
+        else
+            SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", nullptr);
     }
 
     /* 诊断：把实际传给 WebView2 的参数写进文件，方便排查 */
@@ -859,11 +913,19 @@ BRIDGE_API void BRIDGE_CALL SW_SetChunkSize(int kb) {
     g_chunkSize = kb <= 0 ? 0 : kb * 1024;
 }
 
-/* 单项配置：name 为 ASCII 选项名（不区分大小写），value 0/1 */
+/* 单项配置：name 为 ASCII 选项名（不区分大小写），value 0/1
+ *   额外支持 "apiLog"：0=关闭 1=精简（默认）2=含参数预览 */
 BRIDGE_API void BRIDGE_CALL SW_SetOption(const char* nameGbk, int value) {
     if (!nameGbk) return;
     std::string name = GbkToUtf8(nameGbk);
     for (auto& c : name) if (c >= 'A' && c <= 'Z') c += 32;
+
+    /* apiLog 是 0/1/2 三档，不走 0/1 归一化 */
+    if (name == "apilog") {
+        g_apiLogLevel = value < 0 ? 0 : (value > 2 ? 2 : value);
+        return;
+    }
+
     int v = value ? 1 : 0;
     {
         std::lock_guard<std::mutex> lock(g_configMutex);
@@ -874,6 +936,28 @@ BRIDGE_API void BRIDGE_CALL SW_SetOption(const char* nameGbk, int value) {
         else if (name == "statusbar")  g_config.statusBar = v;
         else if (name == "scriptdialogs") g_config.scriptDialogs = v;
         else return;
+    }
+    if (g_ready && g_msgWnd) PostMessage(g_msgWnd, WM_APP_APPLY_CONFIG, 0, 0);
+}
+
+/* 开发模式总开关（建议在 SW_Init 之前调用一次）
+ *   SW_SetDevMode(1)  开发态：不做任何限制，调试端口/开发者工具照常可用
+ *   SW_SetDevMode(0)  发布态：
+ *        - 调试端口参数不进入浏览器进程（即使之前调过 SW_SetDebugPort）
+ *        - 禁用开发者工具（F12 / 右键"检查"）
+ *        - 禁用浏览器快捷键（防 Ctrl+Shift+I 绕过）
+ *        - 诊断日志降为精简，参数内容不落盘
+ * 不调用本函数时保持原有行为（向后兼容）。 */
+BRIDGE_API void BRIDGE_CALL SW_SetDevMode(int enable) {
+    const bool dev = enable != 0;
+    g_devMode = dev ? 1 : 0;
+    if (!dev) {
+        {
+            std::lock_guard<std::mutex> lock(g_configMutex);
+            g_config.devTools = 0;
+            g_config.acceleratorKeys = 0;
+        }
+        if (g_apiLogLevel.load() > 1) g_apiLogLevel = 1;
     }
     if (g_ready && g_msgWnd) PostMessage(g_msgWnd, WM_APP_APPLY_CONFIG, 0, 0);
 }
@@ -898,9 +982,11 @@ BRIDGE_API void BRIDGE_CALL SW_SetConfig(const char* configJsonGbk) {
 
 /* ---------- 环境级配置导出（必须在 SW_Init 之前调用） ---------- */
 
-/* 开启 CDP 远程调试端口。WebView2 要求配合 --remote-allow-origins=* 才允许外部连接 */
+/* 开启 CDP 远程调试端口。WebView2 要求配合 --remote-allow-origins=* 才允许外部连接。
+   发布态（SW_SetDevMode(0)）下直接忽略，避免误在客户机上留后门。 */
 BRIDGE_API void BRIDGE_CALL SW_SetDebugPort(int port) {
     if (port <= 0 || port > 65535) return;
+    if (g_devMode.load() == 0) return;   /* 发布态：拒绝开启调试端口 */
     AppendBrowserArg(L"--remote-debugging-port=" + std::to_wstring(port));
     AppendBrowserArg(L"--remote-allow-origins=*");
 }
