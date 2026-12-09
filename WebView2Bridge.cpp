@@ -304,9 +304,20 @@ static std::string JsonEscape(const std::string& s) {
 
 /* ---------------- 前端消息分发 ---------------- */
 static void DispatchApiTask(ApiTask&& t) {
+    /* 日志只记前 200 字节预览：大消息（分片拼装后可达数 MB）若全量写入，
+       单次运行就能把 sw_api_log.txt 撑到十几 MB。 */
+    std::string preview;
+    if (t.paramsJson.size() > 200) {
+        size_t cut = 200;
+        /* 回退到 UTF-8 字符边界，避免日志里出现半个汉字 */
+        while (cut > 0 && ((unsigned char)t.paramsJson[cut] & 0xC0) == 0x80) --cut;
+        preview = t.paramsJson.substr(0, cut) + "...";
+    } else {
+        preview = t.paramsJson;
+    }
     ApiLog("e2h api callId=" + std::to_string(t.contextId) +
            " name=[" + t.apiName + "] callback=[" + t.callbackName +
-           "] params=[" + t.paramsJson + "] size=" + std::to_string(t.paramsJson.size()));
+           "] params=[" + preview + "] size=" + std::to_string(t.paramsJson.size()));
     {
         std::lock_guard<std::mutex> lock(g_apiMutex);
         g_apiQueue.push_back(std::move(t));
