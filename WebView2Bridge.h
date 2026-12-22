@@ -63,7 +63,8 @@ BRIDGE_API int  BRIDGE_CALL SW_IsReady();
  * 4.1.0 = 410（内置标题栏）    4.1.1 = 411（窗口圆角）
  * 4.2.0 = 420（图标间距 / 字节集图标 / 内置地址栏）
  * 4.3.0 = 430（CDP 局域网网关 / 浏览器指纹 / 启动前预设 Cookie）
- * 4.3.1 = 431（Cookie 支持 JSON 对象/数组 + URL/Cookie 字符串两种格式） */
+ * 4.3.1 = 431（Cookie 支持 JSON 对象/数组 + URL/Cookie 字符串两种格式）
+ * 4.3.2 = 432（Cookie 空 domain 自动从起始 URL 推导 + 写入诊断日志） */
 BRIDGE_API int  BRIDGE_CALL SW_GetVersion();
 
 /* 大消息分片阈值，单位 KB，默认 128。
@@ -266,7 +267,9 @@ BRIDGE_API void BRIDGE_CALL SW_SetFingerprint(const char* fpJsonGbk);
  *     sameSite: 0=None, 1=Lax(默认), 2=Strict
  *   SW_SetCookieString(str, domain, path) URL/Cookie 字符串专用，返回解析条数
  *     支持 "Cookie: a=1; b=2"、"a=1&b=2"（URL 解码）、
- *     "a=1; Path=/; Domain=app.local; Max-Age=3600; HttpOnly; Secure; SameSite=Lax"
+ *     "a=1; Path=/; Domain=.app.local; Max-Age=3600; HttpOnly; Secure; SameSite=Lax"
+ *   domain 留空时（含 SW_AddCookie 字符串格式）会自动取起始 URL 的主机名，
+ *     www.xxx.com 会推导成 .xxx.com；写入结果看 WebViewData\sw_cookie_log.txt
  *   SW_SetCookie(name, value, domain, path)  简易四项
  *   SW_DeleteCookies(name, domain)           删除同名 Cookie（path "/"）
  *   SW_ClearCookies()                        清空全部

@@ -62,8 +62,9 @@
    4.2.1 = 421（修复圆角白边：标题栏不再单独裁 RGN + DWM 边框色可配 + 缝隙填充）
    4.2.2 = 422（标题栏底部分隔线默认关闭且可配；前端细窄浅色滚动条）
    4.3.0 = 430（CDP 局域网网关 / 浏览器指纹 / 启动前预设 Cookie）
-   4.3.1 = 431（Cookie 支持 JSON 对象/数组 + URL/Cookie 字符串两种格式） */
-#define BRIDGE_VERSION 431
+   4.3.1 = 431（Cookie 支持 JSON 对象/数组 + URL/Cookie 字符串两种格式）
+   4.3.2 = 432（Cookie 空 domain 自动从起始 URL 推导 + 属性回填 + 写入诊断日志） */
+#define BRIDGE_VERSION 432
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -1895,6 +1896,43 @@ static void ApplyFingerprintToWebView() {
     h->Release();
 }
 
+/* ---------------- v4.3.2：Cookie 域名兜底 + 写入诊断 ----------------
+   微软文档：AddOrUpdateCookie 「will fail if the domain of the given cookie
+   is not specified」；且 ".bing.com" / "bing.com" / "www.bing.com"
+   被视为三个不同的域。SW_AddCookie 的字符串格式天然没有域名信息，
+   所以这里在真正写入前，用起始 URL 的主机名兜底。 */
+static void CookieDiag(const char* msg) {
+    if (g_diagDir.empty()) return;
+    std::wstring p = g_diagDir + L"\\sw_cookie_log.txt";
+    FILE* f = _wfopen(p.c_str(), L"a");
+    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
+}
+/* 只记 name 不记 value，避免明文 Cookie 落盘 */
+static void CookieDiagName(const char* tag, const std::wstring& name) {
+    char n[256] = {};
+    WideCharToMultiByte(CP_UTF8, 0, name.c_str(), -1, n, sizeof(n) - 1, nullptr, nullptr);
+    char buf[320];
+    snprintf(buf, sizeof(buf), "%s name=%s", tag, n);
+    CookieDiag(buf);
+}
+static std::wstring GuessCookieDomain() {
+    std::wstring u = g_startUrl;
+    size_t p = u.find(L"://");
+    if (p == std::wstring::npos) return L"";
+    p += 3;
+    size_t e = u.find_first_of(L"/?#", p);
+    std::wstring host = u.substr(p, e == std::wstring::npos ? std::wstring::npos : e - p);
+    size_t at = host.rfind(L'@');
+    if (at != std::wstring::npos) host = host.substr(at + 1);
+    size_t colon = host.find(L':');
+    if (colon != std::wstring::npos) host = host.substr(0, colon);
+    if (host.empty()) return L"";
+    /* www.amazon.com -> .amazon.com（domain cookie，www 及其它子域都能收到） */
+    if (host.size() > 4 && host.compare(0, 4, L"www.") == 0)
+        return L"." + host.substr(4);
+    return host;
+}
+
 /* 在 Navigate 之前把预设 Cookie 写进 CookieManager（同步调用，UI 线程） */
 static void ApplyCookiesToWebView() {
     if (!g_webview) return;
@@ -1913,18 +1951,38 @@ static void ApplyCookiesToWebView() {
         }
         for (const auto& d : dels)
             mgr->DeleteCookiesWithDomainAndPath(d.name.c_str(), d.domain.c_str(), d.path.c_str());
-        for (const auto& c : adds) {
+        const std::wstring autoDomain = GuessCookieDomain();
+        int okCnt = 0, failCreate = 0, failAdd = 0, noDomain = 0;
+        for (const CookieSpec& c0 : adds) {
+            CookieSpec c = c0;
+            if (c.domain.empty()) c.domain = autoDomain;   /* v4.3.2 自动兜底 */
+            if (c.domain.empty()) { ++noDomain; CookieDiagName("noDomain", c.name); continue; }
             ICoreWebView2Cookie* ck = nullptr;
-            if (FAILED(mgr->CreateCookie(c.name.c_str(), c.value.c_str(),
-                    c.domain.c_str(), c.path.c_str(), &ck)) || !ck) continue;
+            HRESULT hr = mgr->CreateCookie(c.name.c_str(), c.value.c_str(),
+                    c.domain.c_str(), c.path.c_str(), &ck);
+            if (FAILED(hr) || !ck) {
+                ++failCreate;
+                if (ck) ck->Release();
+                CookieDiagName("createFail", c.name);
+                continue;
+            }
             if (c.expires >= 0) ck->put_Expires(c.expires);
             ck->put_IsHttpOnly(c.httpOnly);
             ck->put_IsSecure(c.secure);
             if (c.sameSite >= 0 && c.sameSite <= 2)
                 ck->put_SameSite((COREWEBVIEW2_COOKIE_SAME_SITE_KIND)c.sameSite);
-            mgr->AddOrUpdateCookie(ck);
+            if (FAILED(mgr->AddOrUpdateCookie(ck))) {
+                ++failAdd;
+                CookieDiagName("addFail", c.name);
+            } else ++okCnt;
             ck->Release();
         }
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+            "apply: total=%d ok=%d createFail=%d addFail=%d noDomain=%d autoDomain=%s",
+            (int)adds.size(), okCnt, failCreate, failAdd, noDomain,
+            autoDomain.empty() ? "<none>" : "<from startUrl>");
+        CookieDiag(buf);
         mgr->Release();
     }
     wv2->Release();
@@ -2824,7 +2882,13 @@ static std::vector<CookieSpec> ParseCookieString(const std::string& raw,
         if (j == s.size()) break;
         i = j + 1;
     }
-    for (const auto& seg : segs) {
+    for (const auto& seg0 : segs) {
+        /* 复制请求头时常连带粘进 "Device-Memory: 8" 之类的下一行，截断掉，
+           避免污染 csm-hit 这类末尾 cookie 的值 */
+        std::string seg = seg0;
+        size_t nl = seg.find_first_of("\r\n");
+        if (nl != std::string::npos) seg = seg.substr(0, nl);
+        seg = TrimCookie(seg);
         if (seg.empty()) continue;
         size_t eq = seg.find('=');
         if (eq == std::string::npos) {
@@ -2842,7 +2906,8 @@ static std::vector<CookieSpec> ParseCookieString(const std::string& raw,
                 curPath = Utf8ToWide(val);
                 if (!out.empty()) out.back().path = curPath;
             } else if (key == "domain" && !val.empty()) {
-                if (val[0] == '.') val = val.substr(1);
+                /* 保留前导点：".amazon.com" 是 domain cookie（含子域），
+                   与 "amazon.com" 在 WebView2 里是两个不同的域 */
                 curDomain = Utf8ToWide(val);
                 if (!out.empty()) out.back().domain = curDomain;
             } else if (key == "expires" && !out.empty()) {
@@ -2870,6 +2935,10 @@ static std::vector<CookieSpec> ParseCookieString(const std::string& raw,
         c.path = curPath;
         out.push_back(c);
     }
+    /* Domain= 属性可能写在串末尾，回填给所有还没拿到域名的条目；
+       仍为空的条目由 ApplyCookiesToWebView 用起始 URL 兜底 */
+    if (!curDomain.empty())
+        for (auto& c : out) if (c.domain.empty()) c.domain = curDomain;
     return out;
 }
 
