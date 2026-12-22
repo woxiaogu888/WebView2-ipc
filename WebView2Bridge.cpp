@@ -63,8 +63,10 @@
    4.2.2 = 422（标题栏底部分隔线默认关闭且可配；前端细窄浅色滚动条）
    4.3.0 = 430（CDP 局域网网关 / 浏览器指纹 / 启动前预设 Cookie）
    4.3.1 = 431（Cookie 支持 JSON 对象/数组 + URL/Cookie 字符串两种格式）
-   4.3.2 = 432（Cookie 空 domain 自动从起始 URL 推导 + 属性回填 + 写入诊断日志） */
-#define BRIDGE_VERSION 432
+   4.3.2 = 432（Cookie 空 domain 自动从起始 URL 推导 + 属性回填 + 写入诊断日志）
+   4.3.3 = 433（多实例 CDP 隔离：内部调试端口按对外端口唯一推导 + 创建环境前占用探测，
+                 禁止所有实例共用 9233；增加 sw_instance.txt 实例诊断） */
+#define BRIDGE_VERSION 433
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -300,6 +302,45 @@ static void SetDebugArgs(int port) {
     out += L"--remote-debugging-port=" + std::to_wstring(port);
     out += L" --remote-allow-origins=*";
     g_browserArgs = out;
+}
+
+/* ---------------- v4.3.3：多实例 CDP 端口隔离 ----------------
+   旧实现在宿主没调 SW_SetDebugPort 时把内部端口写死 9233，于是同时启动
+   N 个终端就有 N 个实例都带 --remote-debugging-port=9233：只有第 1 个
+   实例的 DevTools 监听成功，而 N 个局域网网关全部转发到 127.0.0.1:9233，
+   /json 返回的 target 列表一模一样，CDP 注入全落进第 1 个窗口。
+   现在：由对外端口确定性推导唯一内部端口 + 启动前 bind 探测 + 冲突顺延。 */
+static int DeriveCdpPort(int lanPort) {
+    /* 落在 30000..59999，与常见对外端口段(10000~29999)错开；
+       lanPort 不同 -> 结果不同（除非正好相差 30000，由 PickFreeCdpPort 兜底）。*/
+    int p = 30000 + (lanPort % 30000);
+    if (p < 30000) p = 30000;
+    if (p > 59999) p = 59999;
+    if (p == lanPort) p = (p == 59999) ? 59998 : p + 1;
+    return p;
+}
+
+/* 探测 127.0.0.1:p 能否 bind（DevTools 正是绑 loopback）。
+   被占用则顺延到下一个空闲端口，绝不回退/复用已有端口。 */
+static int PickFreeCdpPort(int prefer, int lanPort) {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return prefer;
+    int p = prefer;
+    for (int i = 0; i < 256; ++i) {
+        if (p < 30000 || p > 59999) p = 30000;
+        if (p == lanPort) { ++p; continue; }
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return p;
+        sockaddr_in a = {};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((u_short)p);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int r = bind(s, (sockaddr*)&a, sizeof(a));
+        closesocket(s);
+        if (r == 0) return p;      /* 空闲，可用 */
+        ++p;
+    }
+    return prefer;
 }
 
 struct ApiTask {
@@ -2183,14 +2224,49 @@ static void CdpGatewayMain(int lanPort, int cdpPort) {
     CdpDiag("gateway stopped");
     /* 故意不调用 WSACleanup：可能还有 detached 连接线程在用 Winsock */
 }
+/* v4.3.3：确认上游 DevTools 真的在 127.0.0.1:cdpPort 上应答 /json/version。
+   仅用于诊断留痕，不阻断网关（浏览器刚起来时可能尚未就绪）。 */
+static bool VerifyCdpUpstream(int cdpPort) {
+    SOCKET s = ConnectUpstream(cdpPort);
+    if (s == INVALID_SOCKET) return false;
+    const char* req = "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    bool ok = false;
+    if (SendAll(s, req, (int)strlen(req))) {
+        char buf[2048];
+        int ms = 2000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&ms, sizeof(ms));
+        int n = recv(s, buf, sizeof(buf) - 1, 0);
+        if (n > 0) {
+            buf[n] = 0;
+            ok = strstr(buf, "200") != nullptr && strstr(buf, "Browser") != nullptr;
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+
 static void StartCdpGateway() {
     if (g_devMode.load() == 0) return;        /* 发布态一律不开局域网后门 */
     int lan = g_lanPort.load(), cdp = g_cdpPort.load();
     if (lan <= 0 || cdp <= 0) return;
+    g_gatewayDiag = g_diagDir;                /* CdpDiag 依赖它，必须先设 */
+    if (lan == cdp) {
+        CdpDiag("ERROR lanPort == cdpPort, refuse to start (would self-loop)");
+        return;
+    }
+    /* 一一对应关系落盘，排查时可直接看每个实例的真实上游端口 */
+    {
+        char m[200];
+        snprintf(m, sizeof(m),
+                 "instance mapping 0.0.0.0:%d -> 127.0.0.1:%d pid=%lu",
+                 lan, cdp, (unsigned long)GetCurrentProcessId());
+        CdpDiag(m);
+    }
+    CdpDiag(VerifyCdpUpstream(cdp) ? "upstream /json/version OK"
+                                   : "WARN upstream /json/version not ready yet");
     std::lock_guard<std::mutex> lock(g_gatewayMutex);
     if (g_gatewayThread) return;
     g_gatewayStop = false;
-    g_gatewayDiag = g_diagDir;
     g_gatewayThread = new std::thread(CdpGatewayMain, lan, cdp);
 }
 static void StopCdpGateway() {
@@ -2454,6 +2530,65 @@ BRIDGE_API int BRIDGE_CALL SW_Init(HWND hostWnd, const char* userDataDirGbk, con
         ApplyTitleBarRegion(g_tbWnd);
     }
 
+    /* v4.3.3：创建环境前最后一道隔离检查。SW_SetRemoteDebug 可能调用得很早，
+       期间别的终端也许抢先占用了推导出的内部端口。这里再次探测，必要时
+       改写启动参数，保证 --remote-debugging-port 与网关转发目标一致且唯一。 */
+    if (g_devMode.load() != 0 && g_cdpPort.load() > 0) {
+        int old = g_cdpPort.load();
+        int p = PickFreeCdpPort(old, g_lanPort.load());
+        if (p != old) {
+            g_cdpPort = p;
+            SetDebugArgs(p);
+        }
+    }
+
+    /* v4.3.3：UserDataFolder 独占性检查。共用同一个 UDF 时 WebView2 会复用
+       同一个 msedgewebview2.exe 浏览器进程（以及同一个调试端口），多终端
+       会全部挤进第一个实例。这里只做诊断告警，不擅自改宿主传进来的路径。 */
+    if (!udf.empty()) {
+        std::wstring oldp = udf + L"\\sw_instance.txt";
+        FILE* f0 = _wfopen(oldp.c_str(), L"r");
+        if (f0) {
+            wchar_t line[1024] = {};
+            if (fgetws(line, 1024, f0)) {
+                unsigned long oldPid = 0;
+                if (swscanf(line, L"PID=%lu", &oldPid) == 1 && oldPid != 0 &&
+                    oldPid != (unsigned long)GetCurrentProcessId()) {
+                    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, (DWORD)oldPid);
+                    if (h) {
+                        DWORD code = 0;
+                        BOOL got = GetExitCodeProcess(h, &code);
+                        CloseHandle(h);
+                        if (got && code == STILL_ACTIVE) {
+                            std::wstring warn = udf + L"\\sw_instance_warn.txt";
+                            FILE* fw = _wfopen(warn.c_str(), L"w");
+                            if (fw) {
+                                fwprintf(fw,
+                                         L"WARN UserDataFolder shared with live instance PID=%lu\n",
+                                         oldPid);
+                                fclose(fw);
+                            }
+                        }
+                    }
+                }
+            }
+            fclose(f0);
+        }
+    }
+
+    /* v4.3.3 实例诊断：把 PID / UserDataFolder / 对外端口 / 内部端口落盘，
+       调度侧可直接核对「对外端口 -> 实例」的一一对应关系。 */
+    if (!udf.empty()) {
+        std::wstring diag = udf + L"\\sw_instance.txt";
+        FILE* f = _wfopen(diag.c_str(), L"w");
+        if (f) {
+            fwprintf(f, L"PID=%lu UDF=%s LAN=%d CDP=%d DEV=%d\n",
+                     (unsigned long)GetCurrentProcessId(), udf.c_str(),
+                     g_lanPort.load(), g_cdpPort.load(), g_devMode.load());
+            fclose(f);
+        }
+    }
+
     /* 发布态兜底：把误加的调试参数从启动参数里剔除 */
     if (g_devMode.load() == 0) {
         std::lock_guard<std::mutex> lock(g_browserArgsMutex);
@@ -2714,16 +2849,19 @@ BRIDGE_API void BRIDGE_CALL SW_SetBrowserArgs(const char* extraArgsGbk) {
  * v4.3 新增导出
  * ============================================================ */
 
-/* 开启 CDP 局域网网关：监听 0.0.0.0:lanPort，转发到 127.0.0.1:cdpPort。
-   发布态（SW_SetDevMode(0)）下直接忽略；传 0 关闭。
-   必须在 SW_Init 之前调用。若未调 SW_SetDebugPort，内部端口自动用 9233；
-   若两者撞端口，内部端口自动错开一位，避免 0.0.0.0 与 127.0.0.1 抢占。 */
+/* 开启 CDP 局域网网关：监听 0.0.0.0:lanPort，转发到本实例独立的
+   127.0.0.1:cdpPort。发布态（SW_SetDevMode(0)）下直接忽略；传 0 关闭。
+   必须在 SW_Init 之前调用。
+   v4.3.3：若宿主未调 SW_SetDebugPort，内部端口由 lanPort 唯一推导
+   （绝不再写死 9233），并在设置前用 bind 探测是否被别的实例占用，
+   冲突则顺延到空闲端口；保证每个对外端口一一对应自己的 DevTools。 */
 BRIDGE_API void BRIDGE_CALL SW_SetRemoteDebug(int lanPort) {
     if (lanPort <= 0 || lanPort > 65535) { g_lanPort = 0; return; }
     if (g_devMode.load() == 0) return;   /* 发布态：拒绝开局域网后门 */
     int cdp = g_cdpPort.load();
-    if (cdp <= 0) cdp = 9233;
+    if (cdp <= 0) cdp = DeriveCdpPort(lanPort);
     if (cdp == lanPort) cdp = (lanPort == 65535) ? (lanPort - 1) : (lanPort + 1);
+    cdp = PickFreeCdpPort(cdp, lanPort);
     g_cdpPort = cdp;
     SetDebugArgs(cdp);
     g_lanPort = lanPort;
