@@ -61,7 +61,8 @@ BRIDGE_API int  BRIDGE_CALL SW_IsReady();
 /* 返回 DLL 版本号（主*10000 + 次*100 + 修），用于确认加载的是最新 DLL。
  * 4.0.0 = 400（分片 / 超时 / 线程安全导出 / Shutdown 等待）
  * 4.1.0 = 410（内置标题栏）    4.1.1 = 411（窗口圆角）
- * 4.2.0 = 420（图标间距 / 字节集图标 / 内置地址栏） */
+ * 4.2.0 = 420（图标间距 / 字节集图标 / 内置地址栏）
+ * 4.3.0 = 430（CDP 局域网网关 / 浏览器指纹 / 启动前预设 Cookie） */
 BRIDGE_API int  BRIDGE_CALL SW_GetVersion();
 
 /* 大消息分片阈值，单位 KB，默认 128。
@@ -212,6 +213,63 @@ BRIDGE_API void BRIDGE_CALL SW_SetBorderColor(const char* colorGbk);
  */
 BRIDGE_API int  BRIDGE_CALL SW_SetTitleIconFromMemory(const void* data, int size);
 BRIDGE_API void BRIDGE_CALL SW_SetAddressText(const char* textGbk);
+
+/* ---------- v4.3-a CDP 局域网网关 ----------
+ * Chromium 128+ / Edge 154 已忽略 --remote-debugging-address=0.0.0.0，
+ * DevTools HTTP 服务永远只监听 127.0.0.1，所以加浏览器参数没用。
+ * DLL 内置一个轻量 TCP 网关解决：
+ *     0.0.0.0:<lanPort>  ->  127.0.0.1:<内部端口>
+ * 并把 /json/version、/json/list 响应里的 127.0.0.1:<内部端口>
+ * 改写成客户端实际访问的 <局域网IP>:<lanPort>，
+ * 这样另一台机器的 DevTools / CDP 工具才能完整连上。
+ *
+ *   SW_SetRemoteDebug(9233)   监听 0.0.0.0:9233；传 0 关闭
+ *   SW_GetRemoteDebugPort()   返回当前对外端口，0 = 未开启
+ *
+ * 内部 CDP 端口由 SW_SetDebugPort 指定（未调用时自动 9233），
+ * 若与对外端口相同会自动错开一位。必须在 SW_Init 之前调用，
+ * 发布态 SW_SetDevMode(0) 下直接忽略。
+ *
+ * 安全提示：局域网暴露 CDP 等于把浏览器的完全控制权交出去，
+ * 只可在可信内网的开发阶段使用，发布前务必关闭。
+ */
+BRIDGE_API void BRIDGE_CALL SW_SetRemoteDebug(int lanPort);
+BRIDGE_API int  BRIDGE_CALL SW_GetRemoteDebugPort();
+
+/* ---------- v4.3-b 浏览器指纹 ----------
+ * SW_SetFingerprint(json)  传入 GBK JSON，生成在「每个文档创建前」注入的脚本，
+ * 用 Object.defineProperty 覆盖 navigator / screen / Intl / WebGL 等只读属性。
+ * 可选字段：
+ *   userAgent, platform, vendor, vendorSub, productSub, language,
+ *   languages("zh-CN,zh" 或 JS 数组), plugins, doNotTrack,
+ *   hardwareConcurrency, deviceMemory, maxTouchPoints, webdriver(0/1),
+ *   screenWidth, screenHeight, availWidth, availHeight, colorDepth,
+ *   pixelDepth, devicePixelRatio, timezone("Asia/Shanghai"),
+ *   timezoneOffset(-480), webglVendor, webglRenderer, customScript(任意JS)
+ * userAgent 会同步写进 ICoreWebView2Settings2，保证 HTTP 请求头与
+ * navigator.userAgent 一致。必须在 SW_Init 之前调用；就绪后调用会在
+ * 当前页立即执行一次，但后续文档仍需重启才生效。
+ */
+BRIDGE_API void BRIDGE_CALL SW_SetFingerprint(const char* fpJsonGbk);
+
+/* ---------- v4.3-c 启动前预设 Cookie ----------
+ * 在 Controller 完成、Navigate 之前通过 ICoreWebView2CookieManager 写入，
+ * 首页请求即可带上；也可在就绪后调用（内部投递到 UI 线程，线程安全）。
+ * domain 用主机名（如 "app.local" 或 "example.com"），path 默认 "/"。
+ *
+ *   SW_AddCookie(json)  完整配置：
+ *     {"name":"sid","value":"xxx","domain":"app.local","path":"/",
+ *      "expires":1766000000,"httpOnly":1,"secure":0,"sameSite":1}
+ *     sameSite: 0=None, 1=Lax(默认), 2=Strict
+ *   SW_SetCookie(name, value, domain, path)  简易四项
+ *   SW_DeleteCookies(name, domain)           删除同名 Cookie（path "/"）
+ *   SW_ClearCookies()                        清空全部
+ */
+BRIDGE_API void BRIDGE_CALL SW_AddCookie(const char* cookieJsonGbk);
+BRIDGE_API void BRIDGE_CALL SW_SetCookie(const char* name, const char* value,
+                                        const char* domain, const char* path);
+BRIDGE_API void BRIDGE_CALL SW_DeleteCookies(const char* name, const char* domain);
+BRIDGE_API void BRIDGE_CALL SW_ClearCookies();
 
 /* 释放资源 */
 BRIDGE_API void BRIDGE_CALL SW_Shutdown();

@@ -30,3 +30,10 @@ EXPORTS
     SW_SetTitleIconFromMemory = _SW_SetTitleIconFromMemory@8 @27
     SW_SetAddressText = _SW_SetAddressText@4 @28
     SW_SetBorderColor = _SW_SetBorderColor@4 @29
+    SW_SetRemoteDebug = _SW_SetRemoteDebug@4 @30
+    SW_GetRemoteDebugPort = _SW_GetRemoteDebugPort@0 @31
+    SW_SetFingerprint = _SW_SetFingerprint@4 @32
+    SW_AddCookie = _SW_AddCookie@4 @33
+    SW_SetCookie = _SW_SetCookie@16 @34
+    SW_DeleteCookies = _SW_DeleteCookies@8 @35
+    SW_ClearCookies = _SW_ClearCookies@0 @36

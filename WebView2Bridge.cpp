@@ -10,6 +10,9 @@
 #ifndef WEBVIEW2BRIDGE_EXPORTS
 #define WEBVIEW2BRIDGE_EXPORTS
 #endif
+/* v4.3：CDP 局域网网关用 Winsock2。必须在 windows.h 之前包含，
+   编译选项已有 WIN32_LEAN_AND_MEAN，windows.h 不会再拉入旧版 winsock.h。 */
+#include <winsock2.h>
 #include "WebView2Bridge.h"
 
 /* WebView2.h 用到 interface 宏（typedef interface ICoreWebView2 ...）。
@@ -31,11 +34,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <thread>      /* v4.3：CDP 网关独立线程 */
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "gdi32.lib")   /* v4.1 标题栏自绘：GDI 对象/双缓冲 */
+#pragma comment(lib, "ws2_32.lib")  /* v4.3：CDP 局域网网关（pragma 内嵌，无需改 workflow 链接行） */
 
 #define WM_APP_API_DISPATCH    (WM_APP + 1)
 #define WM_APP_FLUSH_CALLBACK  (WM_APP + 2)
@@ -53,8 +58,9 @@
    4.1.1 = 411（窗口圆角：Win11 DWM 合成层圆角 / Win10 RGN 回退 + 标题栏上圆角）
    4.2.0 = 420（图标左边距可配 + 内存字节集图标 + 可选内置地址栏，颜色/高度可自定义）
    4.2.1 = 421（修复圆角白边：标题栏不再单独裁 RGN + DWM 边框色可配 + 缝隙填充）
-   4.2.2 = 422（标题栏底部分隔线默认关闭且可配；前端细窄浅色滚动条） */
-#define BRIDGE_VERSION 422
+   4.2.2 = 422（标题栏底部分隔线默认关闭且可配；前端细窄浅色滚动条）
+   4.3.0 = 430（CDP 局域网网关 / 浏览器指纹 / 启动前预设 Cookie） */
+#define BRIDGE_VERSION 430
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -199,7 +205,50 @@ struct BridgeConfig {
 };
 static BridgeConfig g_config;
 static std::mutex g_configMutex;
-static void ApplyConfigToWebView();   /* 前置声明：MsgWndProc 会用到 */
+static void ApplyConfigToWebView();      /* 前置声明：MsgWndProc 会用到 */
+static void ApplyFingerprintToWebView(); /* v4.3 前置声明 */
+static void ApplyCookiesToWebView();     /* v4.3 前置声明 */
+
+/* ---------------- v4.3-a：CDP 局域网网关 ----------------
+   Chromium 128+ / Edge 154 起已忽略 --remote-debugging-address=0.0.0.0，
+   DevTools HTTP 服务永远只绑定 127.0.0.1。因此这里内置一个轻量 TCP 网关：
+       0.0.0.0:<lanPort>  ->  127.0.0.1:<cdpPort>
+   并把 /json/version、/json/list 响应体里的 127.0.0.1:<cdpPort>
+   改写成客户端实际访问的 <host>:<lanPort>，否则局域网 DevTools
+   会拿回去连自己机器上的 127.0.0.1。
+   WebSocket（/devtools/ 下的连接）走纯字节双向转发，不解析协议。 */
+static std::atomic<int>  g_cdpPort{ 0 };       /* SW_SetDebugPort 指定的内部端口 */
+static std::atomic<int>  g_lanPort{ 0 };       /* 对外监听端口，0 = 不开启 */
+static std::atomic<bool> g_gatewayStop{ false };
+static SOCKET            g_gatewaySock = INVALID_SOCKET;
+static std::thread*      g_gatewayThread = nullptr;
+static std::mutex        g_gatewayMutex;
+static std::wstring      g_gatewayDiag;        /* 诊断日志目录 */
+
+/* ---------------- v4.3-b：浏览器指纹 ----------------
+   由 SW_SetFingerprint 传入 JSON，生成一段在每个文档创建前注入的脚本，
+   用 Object.defineProperty 覆盖 navigator / screen / Intl 等只读属性。
+   UA 同时写回 g_config.userAgent（Settings2），保证 HTTP 请求头与
+   navigator.userAgent 一致，避免指纹自相矛盾。 */
+static std::mutex   g_fpMutex;
+static std::string  g_fpJson;                  /* 原始 UTF-8 配置 */
+static std::wstring g_fpScript;                /* 生成好的注入脚本 */
+
+/* ---------------- v4.3-c：启动前预设 Cookie ----------------
+   这些条目在 Controller 完成、Navigate 之前，通过 ICoreWebView2_2::
+   get_CookieManager 同步写入，首页请求即可带上。 */
+struct CookieSpec {
+    std::wstring name, value, domain, path;
+    double expires = -1.0;       /* -1 = 会话 Cookie（IsSession） */
+    BOOL   httpOnly = FALSE;
+    BOOL   secure = FALSE;
+    int    sameSite = -1;        /* -1 = 不显式设置（WebView2 默认 Lax） */
+};
+struct CookieDelete { std::wstring name, domain, path; };
+static std::mutex g_cookieMutex;
+static std::vector<CookieSpec>   g_cookies;
+static std::vector<CookieDelete> g_cookieDeletes;
+static std::atomic<int> g_cookieClear{ 0 };
 
 /* ---------- 环境级配置：累积的 Chromium 启动参数 ----------
    这些参数在 SW_Init 里通过 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
@@ -238,6 +287,17 @@ static std::wstring StripDebugArgs(const std::wstring& in) {
     return out;
 }
 
+/* v4.3：统一（重新）设置调试参数，避免 SW_SetDebugPort / SW_SetRemoteDebug
+   重复追加多个 --remote-debugging-port= 造成端口歧义。 */
+static void SetDebugArgs(int port) {
+    std::lock_guard<std::mutex> lock(g_browserArgsMutex);
+    std::wstring out = StripDebugArgs(g_browserArgs);
+    if (!out.empty()) out += L' ';
+    out += L"--remote-debugging-port=" + std::to_wstring(port);
+    out += L" --remote-allow-origins=*";
+    g_browserArgs = out;
+}
+
 struct ApiTask {
     int sessionId, contextId;
     std::string apiName, paramsJson, callbackName;
@@ -267,7 +327,7 @@ static std::map<std::string, ChunkRx> g_chunkRx;
 /* ---------- UI 线程任务队列：让导航/脚本/resize 可从任意线程调用 ----------
    调用方只做「入队 + PostMessage」，真正的 COM 调用统一在 UI 线程完成，
    彻底避免 RPC_E_WRONG_THREAD / 跨线程崩溃。 */
-enum UiCmdKind { UI_EXEC_SCRIPT, UI_NAVIGATE, UI_RESIZE };
+enum UiCmdKind { UI_EXEC_SCRIPT, UI_NAVIGATE, UI_RESIZE, UI_APPLY_COOKIES };
 struct UiCmd {
     UiCmdKind kind = UI_EXEC_SCRIPT;
     std::wstring text;
@@ -1484,6 +1544,8 @@ static LRESULT CALLBACK MsgWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (g_webview) g_webview->ExecuteScript(c.text.c_str(), nullptr);
             } else if (c.kind == UI_NAVIGATE) {
                 if (g_webview) g_webview->Navigate(c.text.c_str());
+            } else if (c.kind == UI_APPLY_COOKIES) {
+                ApplyCookiesToWebView();       /* v4.3：运行时增删 Cookie，UI 线程执行 */
             } else {
                 if (g_controller) g_controller->put_Bounds(c.rc);
             }
@@ -1661,6 +1723,438 @@ static void ApplyConfigToWebView() {
     settings->Release();
 }
 
+/* ============================================================
+ * v4.3：CDP 局域网网关 / 浏览器指纹 / 启动前 Cookie
+ * ============================================================ */
+
+static std::string ReplaceAllStr(std::string s, const std::string& from, const std::string& to) {
+    if (from.empty()) return s;
+    size_t p = 0;
+    while ((p = s.find(from, p)) != std::string::npos) {
+        s.replace(p, from.size(), to);
+        p += to.size();
+    }
+    return s;
+}
+static std::string LowerCopy(std::string s) {
+    for (auto& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    return s;
+}
+/* 把 UTF-8 文本转成安全的 JS 字符串字面量（不含外层调用，返回带引号） */
+static std::string JsQuote(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '"':  out += "\\\""; break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:
+            if (c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", (unsigned)c); out += b; }
+            else out += (char)c;
+        }
+    }
+    out += '"';
+    return out;
+}
+static void FpDef(std::string& s, const char* obj, const char* prop, const std::string& val) {
+    s += "try{Object.defineProperty("; s += obj; s += ','; s += JsQuote(prop);
+    s += ",{get:function(){return "; s += val; s += ";},configurable:true,enumerable:true});}catch(e){}";
+}
+static std::string JsArrayFrom(const std::string& v) {
+    if (v.empty()) return "";
+    if (v[0] == '[') return v;              /* 直接给 JS 数组字面量 */
+    std::string out = "[";
+    size_t i = 0;
+    while (i < v.size()) {
+        size_t j = v.find(',', i);
+        if (j == std::string::npos) j = v.size();
+        std::string item = v.substr(i, j - i);
+        if (!item.empty()) { if (out.size() > 1) out += ','; out += JsQuote(item); }
+        i = j + 1;
+    }
+    out += ']';
+    return out;
+}
+
+/* 根据指纹 JSON 生成「文档创建前」注入脚本。
+   所有字段都可选；customScript 可追加任意 JS（高级扩展）。 */
+static std::wstring BuildFingerprintScript(const std::string& j) {
+    std::string s = "(function(){'use strict';";
+    std::string v;
+    std::string ua = JsonGetString(j, "userAgent");
+    if (!ua.empty()) {
+        FpDef(s, "navigator", "userAgent", JsQuote(ua));
+        std::string av = ua;
+        size_t p = av.find("Mozilla/");
+        if (p == 0) av = av.substr(8);
+        FpDef(s, "navigator", "appVersion", JsQuote(av));
+    }
+    v = JsonGetString(j, "platform");
+    if (!v.empty()) FpDef(s, "navigator", "platform", JsQuote(v));
+    v = JsonGetString(j, "vendor");
+    if (!v.empty()) FpDef(s, "navigator", "vendor", JsQuote(v));
+    v = JsonGetString(j, "vendorSub");
+    if (!v.empty()) FpDef(s, "navigator", "vendorSub", JsQuote(v));
+    v = JsonGetString(j, "productSub");
+    if (!v.empty()) FpDef(s, "navigator", "productSub", JsQuote(v));
+    v = JsonGetString(j, "language");
+    if (!v.empty()) FpDef(s, "navigator", "language", JsQuote(v));
+    v = JsonGetString(j, "languages");
+    if (!v.empty()) FpDef(s, "navigator", "languages", JsArrayFrom(v));
+    v = JsonGetString(j, "plugins");
+    if (FindKey(j, "plugins") != std::string::npos) FpDef(s, "navigator", "plugins", JsArrayFrom(v));
+    v = JsonGetString(j, "doNotTrack");
+    if (!v.empty()) FpDef(s, "navigator", "doNotTrack", JsQuote(v));
+
+    if (FindKey(j, "hardwareConcurrency") != std::string::npos)
+        FpDef(s, "navigator", "hardwareConcurrency", std::to_string(JsonGetInt(j, "hardwareConcurrency")));
+    if (FindKey(j, "deviceMemory") != std::string::npos)
+        FpDef(s, "navigator", "deviceMemory", std::to_string(JsonGetInt(j, "deviceMemory")));
+    if (FindKey(j, "maxTouchPoints") != std::string::npos)
+        FpDef(s, "navigator", "maxTouchPoints", std::to_string(JsonGetInt(j, "maxTouchPoints")));
+    /* 自动化标志：默认抹成 false，除非显式传 1 */
+    FpDef(s, "navigator", "webdriver", JsonGetBool(j, "webdriver", 0) ? "true" : "false");
+
+    if (FindKey(j, "screenWidth") != std::string::npos)
+        FpDef(s, "screen", "width", std::to_string(JsonGetInt(j, "screenWidth")));
+    if (FindKey(j, "screenHeight") != std::string::npos)
+        FpDef(s, "screen", "height", std::to_string(JsonGetInt(j, "screenHeight")));
+    if (FindKey(j, "availWidth") != std::string::npos)
+        FpDef(s, "screen", "availWidth", std::to_string(JsonGetInt(j, "availWidth")));
+    if (FindKey(j, "availHeight") != std::string::npos)
+        FpDef(s, "screen", "availHeight", std::to_string(JsonGetInt(j, "availHeight")));
+    if (FindKey(j, "colorDepth") != std::string::npos)
+        FpDef(s, "screen", "colorDepth", std::to_string(JsonGetInt(j, "colorDepth")));
+    if (FindKey(j, "pixelDepth") != std::string::npos)
+        FpDef(s, "screen", "pixelDepth", std::to_string(JsonGetInt(j, "pixelDepth")));
+    if (FindKey(j, "devicePixelRatio") != std::string::npos)
+        FpDef(s, "window", "devicePixelRatio", std::to_string(JsonGetInt(j, "devicePixelRatio")));
+
+    std::string tz = JsonGetString(j, "timezone");
+    if (!tz.empty()) {
+        s += "try{var _ro=Intl.DateTimeFormat.prototype.resolvedOptions;";
+        s += "Intl.DateTimeFormat.prototype.resolvedOptions=function(){var r=_ro.apply(this,arguments);";
+        s += "try{Object.defineProperty(r,'timeZone',{value:"; s += JsQuote(tz);
+        s += ",configurable:true,enumerable:true});}catch(e){r.timeZone="; s += JsQuote(tz);
+        s += ";}return r;};}catch(e){}";
+    }
+    if (FindKey(j, "timezoneOffset") != std::string::npos) {
+        s += "try{Date.prototype.getTimezoneOffset=function(){return ";
+        s += std::to_string(JsonGetInt(j, "timezoneOffset")); s += ";};}catch(e){}";
+    }
+
+    std::string wv = JsonGetString(j, "webglVendor");
+    std::string wr = JsonGetString(j, "webglRenderer");
+    if (!wv.empty() || !wr.empty()) {
+        s += "try{[typeof WebGLRenderingContext!=='undefined'?WebGLRenderingContext:null,";
+        s += "typeof WebGL2RenderingContext!=='undefined'?WebGL2RenderingContext:null].forEach(function(C){";
+        s += "if(!C)return;var _g=C.prototype.getParameter;C.prototype.getParameter=function(x){";
+        if (!wv.empty()) { s += "if(x===37445)return "; s += JsQuote(wv); s += ";"; }
+        if (!wr.empty()) { s += "if(x===37446)return "; s += JsQuote(wr); s += ";"; }
+        s += "return _g.apply(this,arguments);};});}catch(e){}";
+    }
+
+    std::string custom = JsonGetString(j, "customScript");
+    if (!custom.empty()) { s += "try{"; s += custom; s += "}catch(e){}"; }
+    s += "})();";
+    return Utf8ToWide(s);
+}
+
+class AddScriptCompletedHandler : public ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler {
+    LONG ref_;
+public:
+    AddScriptCompletedHandler() : ref_(1) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler) {
+            *ppv = static_cast<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler*>(this);
+            AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT, LPCWSTR) override { return S_OK; }
+};
+
+static void ApplyFingerprintToWebView() {
+    if (!g_webview) return;
+    std::wstring script;
+    { std::lock_guard<std::mutex> lock(g_fpMutex); script = g_fpScript; }
+    if (script.empty()) return;
+    AddScriptCompletedHandler* h = new AddScriptCompletedHandler();
+    g_webview->AddScriptToExecuteOnDocumentCreated(script.c_str(), h);
+    h->Release();
+}
+
+/* 在 Navigate 之前把预设 Cookie 写进 CookieManager（同步调用，UI 线程） */
+static void ApplyCookiesToWebView() {
+    if (!g_webview) return;
+    ICoreWebView2_2* wv2 = nullptr;
+    if (FAILED(g_webview->QueryInterface(IID_ICoreWebView2_2, (void**)&wv2)) || !wv2) return;
+    ICoreWebView2CookieManager* mgr = nullptr;
+    if (SUCCEEDED(wv2->get_CookieManager(&mgr)) && mgr) {
+        if (g_cookieClear.exchange(0)) mgr->DeleteAllCookies();
+        std::vector<CookieDelete> dels;
+        std::vector<CookieSpec>   adds;
+        {
+            std::lock_guard<std::mutex> lock(g_cookieMutex);
+            dels = g_cookieDeletes;
+            g_cookieDeletes.clear();      /* 删除是一次性动作，不能每次重放 */
+            adds = g_cookies;             /* 添加可幂等重放（AddOrUpdate） */
+        }
+        for (const auto& d : dels)
+            mgr->DeleteCookiesWithDomainAndPath(d.name.c_str(), d.domain.c_str(), d.path.c_str());
+        for (const auto& c : adds) {
+            ICoreWebView2Cookie* ck = nullptr;
+            if (FAILED(mgr->CreateCookie(c.name.c_str(), c.value.c_str(),
+                    c.domain.c_str(), c.path.c_str(), &ck)) || !ck) continue;
+            if (c.expires >= 0) ck->put_Expires(c.expires);
+            ck->put_IsHttpOnly(c.httpOnly);
+            ck->put_IsSecure(c.secure);
+            if (c.sameSite >= 0 && c.sameSite <= 2)
+                ck->put_SameSite((COREWEBVIEW2_COOKIE_SAME_SITE_KIND)c.sameSite);
+            mgr->AddOrUpdateCookie(ck);
+            ck->Release();
+        }
+        mgr->Release();
+    }
+    wv2->Release();
+}
+
+/* ---------------- CDP 局域网网关 ---------------- */
+static void CdpDiag(const char* msg) {
+    if (g_gatewayDiag.empty()) return;
+    std::wstring p = g_gatewayDiag + L"\\sw_cdp_gateway.txt";
+    FILE* f = _wfopen(p.c_str(), L"a");
+    if (f) { fprintf(f, "%s\n", msg); fclose(f); }
+}
+static bool SendAll(SOCKET s, const char* p, int n) {
+    while (n > 0) {
+        int k = send(s, p, n, 0);
+        if (k <= 0) return false;
+        p += k; n -= k;
+    }
+    return true;
+}
+static SOCKET ConnectUpstream(int port) {
+    /* 浏览器进程可能刚起来，CDP 服务尚未监听：最多重试 3 秒 */
+    for (int i = 0; i < 30; ++i) {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) return INVALID_SOCKET;
+        sockaddr_in a = {};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((u_short)port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(s, (sockaddr*)&a, sizeof(a)) == 0) return s;
+        closesocket(s);
+        Sleep(100);
+    }
+    return INVALID_SOCKET;
+}
+static std::string GetHeaderVal(const std::string& head, const char* key) {
+    std::string low = LowerCopy(head);
+    std::string k = LowerCopy(std::string(key)) + ":";
+    size_t p = low.find("\r\n" + k);
+    if (p == std::string::npos) {
+        if (low.rfind(k, 0) == 0) p = 0; else return "";
+    } else p += 2;
+    size_t b = p + k.size();
+    while (b < head.size() && head[b] == ' ') ++b;
+    size_t e = head.find("\r\n", b);
+    if (e == std::string::npos) e = head.size();
+    return head.substr(b, e - b);
+}
+static std::string ReplaceHostHeader(const std::string& head, const std::string& newHost) {
+    std::string out;
+    size_t i = 0;
+    while (i < head.size()) {
+        size_t e = head.find("\r\n", i);
+        if (e == std::string::npos) { out += head.substr(i); break; }
+        std::string line = head.substr(i, e - i);
+        if (LowerCopy(line).rfind("host:", 0) == 0) line = "Host: " + newHost;
+        out += line + "\r\n";
+        i = e + 2;
+    }
+    return out;
+}
+static std::string FixContentLength(const std::string& headers, size_t n) {
+    std::string out;
+    size_t i = 0;
+    while (i < headers.size()) {
+        size_t e = headers.find("\r\n", i);
+        if (e == std::string::npos) { out += headers.substr(i); break; }
+        std::string line = headers.substr(i, e - i);
+        if (LowerCopy(line).rfind("content-length:", 0) == 0)
+            line = "Content-Length: " + std::to_string(n);
+        out += line + "\r\n";
+        i = e + 2;
+    }
+    return out;
+}
+static void RelayBoth(SOCKET a, SOCKET b) {
+    char buf[8192];
+    for (;;) {
+        fd_set rd; FD_ZERO(&rd); FD_SET(a, &rd); FD_SET(b, &rd);
+        timeval tv; tv.tv_sec = 300; tv.tv_usec = 0;
+        if (select(0, &rd, nullptr, nullptr, &tv) <= 0) break;
+        if (FD_ISSET(a, &rd)) {
+            int n = recv(a, buf, sizeof(buf), 0);
+            if (n <= 0 || !SendAll(b, buf, n)) break;
+        }
+        if (FD_ISSET(b, &rd)) {
+            int n = recv(b, buf, sizeof(buf), 0);
+            if (n <= 0 || !SendAll(a, buf, n)) break;
+        }
+    }
+}
+static size_t HeaderContentLength(const std::string& headers) {
+    std::string v = GetHeaderVal(headers, "Content-Length");
+    if (v.empty()) return (size_t)-1;
+    return (size_t)strtoul(v.c_str(), nullptr, 10);
+}
+static void HandleHttp(SOCKET cli, SOCKET up, const std::string& head,
+                       const std::string& clientHost, int cdpPort) {
+    std::string upHost = "127.0.0.1:" + std::to_string(cdpPort);
+    std::string req = ReplaceHostHeader(head, upHost);
+    if (!SendAll(up, req.data(), (int)req.size())) return;
+    std::string resp;
+    char buf[8192];
+    size_t hp = std::string::npos;
+    while (resp.size() < 262144) {
+        int n = recv(up, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, n);
+        hp = resp.find("\r\n\r\n");
+        if (hp != std::string::npos) break;
+    }
+    if (hp == std::string::npos) return;
+    std::string headers = resp.substr(0, hp + 4);
+    std::string body = resp.substr(hp + 4);
+    size_t need = HeaderContentLength(headers);
+    if (need != (size_t)-1) {
+        while (body.size() < need && body.size() < 8388608) {
+            int n = recv(up, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            body.append(buf, n);
+        }
+    }
+    /* 关键：把 /json/version 与 /json/list 里指向 127.0.0.1 的 ws:// 地址
+       改写成客户端实际访问的局域网地址，DevTools 才能从另一台机器连上。 */
+    body = ReplaceAllStr(body, "127.0.0.1:" + std::to_string(cdpPort), clientHost);
+    body = ReplaceAllStr(body, "localhost:" + std::to_string(cdpPort), clientHost);
+    headers = FixContentLength(headers, body.size());
+    std::string out = headers + body;
+    SendAll(cli, out.data(), (int)out.size());
+}
+static void HandleClient(SOCKET cli, int cdpPort, int lanPort) {
+    int ms = 15000;
+    setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, (char*)&ms, sizeof(ms));
+    std::string head;
+    char buf[4096];
+    while (head.size() < 65536) {
+        int n = recv(cli, buf, sizeof(buf), 0);
+        if (n <= 0) { closesocket(cli); return; }
+        head.append(buf, n);
+        if (head.find("\r\n\r\n") != std::string::npos) break;
+    }
+    std::string host = GetHeaderVal(head, "Host");
+    if (host.empty()) host = "127.0.0.1:" + std::to_string(lanPort);
+    if (host.find(':') == std::string::npos) host += ":" + std::to_string(lanPort);
+    bool ws = LowerCopy(head).find("upgrade: websocket") != std::string::npos;
+    SOCKET up = ConnectUpstream(cdpPort);
+    if (up == INVALID_SOCKET) {
+        const char* e = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        SendAll(cli, e, (int)strlen(e));
+        closesocket(cli);
+        return;
+    }
+    setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, (char*)&ms, sizeof(ms));
+    if (ws) {
+        std::string req = ReplaceHostHeader(head, "127.0.0.1:" + std::to_string(cdpPort));
+        if (SendAll(up, req.data(), (int)req.size())) RelayBoth(cli, up);
+    } else {
+        HandleHttp(cli, up, head, host, cdpPort);
+    }
+    closesocket(up);
+    closesocket(cli);
+}
+static void CdpGatewayMain(int lanPort, int cdpPort) {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { CdpDiag("WSAStartup failed"); return; }
+    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (srv == INVALID_SOCKET) { CdpDiag("socket failed"); return; }
+    int on = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (char*)&on, sizeof(on));
+    sockaddr_in a = {};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((u_short)lanPort);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(srv, (sockaddr*)&a, sizeof(a)) != 0) {
+        CdpDiag("bind failed (port occupied?)"); closesocket(srv); return;
+    }
+    if (listen(srv, 32) != 0) { CdpDiag("listen failed"); closesocket(srv); return; }
+    {
+        std::lock_guard<std::mutex> lock(g_gatewayMutex);
+        g_gatewaySock = srv;
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "gateway listening 0.0.0.0:%d -> 127.0.0.1:%d", lanPort, cdpPort);
+    CdpDiag(msg);
+    while (!g_gatewayStop.load()) {
+        fd_set rd; FD_ZERO(&rd); FD_SET(srv, &rd);
+        timeval tv; tv.tv_sec = 0; tv.tv_usec = 200000;
+        if (select(0, &rd, nullptr, nullptr, &tv) <= 0) continue;
+        SOCKET cli = accept(srv, nullptr, nullptr);
+        if (cli == INVALID_SOCKET) continue;
+        std::thread(HandleClient, cli, cdpPort, lanPort).detach();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_gatewayMutex);
+        g_gatewaySock = INVALID_SOCKET;
+    }
+    closesocket(srv);
+    CdpDiag("gateway stopped");
+    /* 故意不调用 WSACleanup：可能还有 detached 连接线程在用 Winsock */
+}
+static void StartCdpGateway() {
+    if (g_devMode.load() == 0) return;        /* 发布态一律不开局域网后门 */
+    int lan = g_lanPort.load(), cdp = g_cdpPort.load();
+    if (lan <= 0 || cdp <= 0) return;
+    std::lock_guard<std::mutex> lock(g_gatewayMutex);
+    if (g_gatewayThread) return;
+    g_gatewayStop = false;
+    g_gatewayDiag = g_diagDir;
+    g_gatewayThread = new std::thread(CdpGatewayMain, lan, cdp);
+}
+static void StopCdpGateway() {
+    SOCKET s;
+    std::thread* t = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_gatewayMutex);
+        g_gatewayStop = true;
+        s = g_gatewaySock;
+        t = g_gatewayThread;
+    }
+    /* 只 shutdown 唤醒 select，不在这里 closesocket：
+       监听 socket 由网关线程自己关闭，避免重复关闭已被复用的句柄。 */
+    if (s != INVALID_SOCKET) shutdown(s, SD_BOTH);
+    /* join 必须在锁外：网关线程退出前也要拿 g_gatewayMutex */
+    if (t) {
+        if (t->joinable()) t->join();
+        {
+            std::lock_guard<std::mutex> lock(g_gatewayMutex);
+            if (g_gatewayThread == t) g_gatewayThread = nullptr;
+        }
+        delete t;
+    }
+}
+
 class ControllerCompletedHandler : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
     LONG ref_;
 public:
@@ -1698,6 +2192,10 @@ public:
                 SetWindowPos(g_tbWnd, HWND_TOP, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             ApplyConfigToWebView();
+            /* v4.3：指纹脚本必须在任何文档创建之前注册；
+               预设 Cookie 必须在 Navigate 之前写入（首页请求即可带上）。 */
+            ApplyFingerprintToWebView();
+            ApplyCookiesToWebView();
 
             /* 已加载资源包：把 app.local 的请求全部交给内存包处理。
                必须在 Navigate 之前注册，否则首页请求会打不到。 */
@@ -1711,6 +2209,8 @@ public:
 
             g_webview->Navigate(g_startUrl.c_str());
             g_ready = true;
+            /* v4.3：浏览器进程此时必然已启动，CDP 内部端口可用，开局域网网关 */
+            StartCdpGateway();
         }
         return S_OK;
     }
@@ -2130,10 +2630,10 @@ BRIDGE_API void BRIDGE_CALL SW_SetConfig(const char* configJsonGbk) {
 /* 开启 CDP 远程调试端口。WebView2 要求配合 --remote-allow-origins=* 才允许外部连接。
    发布态（SW_SetDevMode(0)）下直接忽略，避免误在客户机上留后门。 */
 BRIDGE_API void BRIDGE_CALL SW_SetDebugPort(int port) {
-    if (port <= 0 || port > 65535) return;
+    if (port <= 0 || port > 65535) { g_cdpPort = 0; return; }
     if (g_devMode.load() == 0) return;   /* 发布态：拒绝开启调试端口 */
-    AppendBrowserArg(L"--remote-debugging-port=" + std::to_wstring(port));
-    AppendBrowserArg(L"--remote-allow-origins=*");
+    g_cdpPort = port;
+    SetDebugArgs(port);
 }
 
 /* 设置代理：如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080 */
@@ -2147,6 +2647,129 @@ BRIDGE_API void BRIDGE_CALL SW_SetProxy(const char* proxyUrlGbk) {
 BRIDGE_API void BRIDGE_CALL SW_SetBrowserArgs(const char* extraArgsGbk) {
     if (!extraArgsGbk || !extraArgsGbk[0]) return;
     AppendBrowserArg(Utf8ToWide(GbkToUtf8(extraArgsGbk)));
+}
+
+/* ============================================================
+ * v4.3 新增导出
+ * ============================================================ */
+
+/* 开启 CDP 局域网网关：监听 0.0.0.0:lanPort，转发到 127.0.0.1:cdpPort。
+   发布态（SW_SetDevMode(0)）下直接忽略；传 0 关闭。
+   必须在 SW_Init 之前调用。若未调 SW_SetDebugPort，内部端口自动用 9233；
+   若两者撞端口，内部端口自动错开一位，避免 0.0.0.0 与 127.0.0.1 抢占。 */
+BRIDGE_API void BRIDGE_CALL SW_SetRemoteDebug(int lanPort) {
+    if (lanPort <= 0 || lanPort > 65535) { g_lanPort = 0; return; }
+    if (g_devMode.load() == 0) return;   /* 发布态：拒绝开局域网后门 */
+    int cdp = g_cdpPort.load();
+    if (cdp <= 0) cdp = 9233;
+    if (cdp == lanPort) cdp = (lanPort == 65535) ? (lanPort - 1) : (lanPort + 1);
+    g_cdpPort = cdp;
+    SetDebugArgs(cdp);
+    g_lanPort = lanPort;
+}
+
+/* 返回当前网关对外端口，0 = 未开启 */
+BRIDGE_API int BRIDGE_CALL SW_GetRemoteDebugPort() {
+    return g_lanPort.load();
+}
+
+/* 浏览器指纹：GBK JSON，字段见文档。必须在 SW_Init 之前调用以获得完整效果；
+   就绪后调用也会在当前页立即执行一次（后续文档仍需重启生效）。 */
+BRIDGE_API void BRIDGE_CALL SW_SetFingerprint(const char* fpJsonGbk) {
+    if (!fpJsonGbk || !fpJsonGbk[0]) return;
+    std::string j = GbkToUtf8(fpJsonGbk);
+    std::wstring script = BuildFingerprintScript(j);
+    std::string ua = JsonGetString(j, "userAgent");
+    {
+        std::lock_guard<std::mutex> lock(g_fpMutex);
+        g_fpJson = j;
+        g_fpScript = script;
+    }
+    if (!ua.empty()) {
+        std::lock_guard<std::mutex> lock(g_configMutex);
+        g_config.userAgent = Utf8ToWide(ua);   /* 同步真实请求头 UA */
+    }
+    if (g_ready && g_msgWnd) {
+        UiCmd c;
+        c.kind = UI_EXEC_SCRIPT;
+        c.text = script;
+        PostUiCmd(std::move(c));
+        PostMessage(g_msgWnd, WM_APP_APPLY_CONFIG, 0, 0);
+    }
+}
+
+static void QueueApplyCookies() {
+    if (g_ready && g_msgWnd) {
+        UiCmd c;
+        c.kind = UI_APPLY_COOKIES;
+        PostUiCmd(std::move(c));
+    }
+}
+static void PushCookieSpec(const CookieSpec& c) {
+    {
+        std::lock_guard<std::mutex> lock(g_cookieMutex);
+        g_cookies.push_back(c);
+    }
+    QueueApplyCookies();
+}
+
+/* 完整 Cookie：JSON 字段 name / value / domain / path / expires(秒) /
+   httpOnly(0/1) / secure(0/1) / sameSite(0=None,1=Lax,2=Strict) */
+BRIDGE_API void BRIDGE_CALL SW_AddCookie(const char* cookieJsonGbk) {
+    if (!cookieJsonGbk || !cookieJsonGbk[0]) return;
+    std::string j = GbkToUtf8(cookieJsonGbk);
+    CookieSpec c;
+    c.name   = Utf8ToWide(JsonGetString(j, "name"));
+    c.value  = Utf8ToWide(JsonGetString(j, "value"));
+    c.domain = Utf8ToWide(JsonGetString(j, "domain"));
+    c.path   = Utf8ToWide(JsonGetString(j, "path"));
+    if (c.path.empty()) c.path = L"/";
+    if (c.name.empty()) return;
+    if (FindKey(j, "expires") != std::string::npos)
+        c.expires = (double)JsonGetInt(j, "expires");
+    c.httpOnly = JsonGetBool(j, "httpOnly", 0) ? TRUE : FALSE;
+    c.secure   = JsonGetBool(j, "secure", 0) ? TRUE : FALSE;
+    if (FindKey(j, "sameSite") != std::string::npos)
+        c.sameSite = JsonGetInt(j, "sameSite");
+    PushCookieSpec(c);
+}
+
+/* 简易 Cookie：四项文本，path 传空自动用 "/" */
+BRIDGE_API void BRIDGE_CALL SW_SetCookie(const char* name, const char* value,
+                                        const char* domain, const char* path) {
+    if (!name || !name[0]) return;
+    CookieSpec c;
+    c.name   = Utf8ToWide(GbkToUtf8(name));
+    c.value  = Utf8ToWide(GbkToUtf8(value ? value : ""));
+    c.domain = Utf8ToWide(GbkToUtf8(domain ? domain : ""));
+    c.path   = Utf8ToWide(GbkToUtf8(path ? path : ""));
+    if (c.path.empty()) c.path = L"/";
+    PushCookieSpec(c);
+}
+
+/* 删除同名 Cookie（path 固定 "/"） */
+BRIDGE_API void BRIDGE_CALL SW_DeleteCookies(const char* name, const char* domain) {
+    CookieDelete d;
+    d.name   = Utf8ToWide(GbkToUtf8(name ? name : ""));
+    d.domain = Utf8ToWide(GbkToUtf8(domain ? domain : ""));
+    d.path   = L"/";
+    if (d.name.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_cookieMutex);
+        g_cookieDeletes.push_back(d);
+    }
+    QueueApplyCookies();
+}
+
+/* 清空全部 Cookie（同时丢弃已排队的新增条目） */
+BRIDGE_API void BRIDGE_CALL SW_ClearCookies() {
+    g_cookieClear = 1;
+    {
+        std::lock_guard<std::mutex> lock(g_cookieMutex);
+        g_cookies.clear();
+        g_cookieDeletes.clear();
+    }
+    QueueApplyCookies();
 }
 
 /* ============================================================
@@ -2411,6 +3034,7 @@ BRIDGE_API void BRIDGE_CALL SW_SetAddressText(const char* textGbk) {
 
 BRIDGE_API void BRIDGE_CALL SW_Shutdown() {
     g_ready = false;
+    StopCdpGateway();   /* v4.3：关闭局域网调试网关，释放监听端口 */
 
     /* v4.1：先恢复宿主窗口原 WndProc 并销毁标题栏，避免 DLL 卸载后残留钩子 */
     if (g_hostWnd && g_oldHostProc && IsWindow(g_hostWnd))
