@@ -37,3 +37,4 @@ EXPORTS
     SW_SetCookie = _SW_SetCookie@16 @34
     SW_DeleteCookies = _SW_DeleteCookies@8 @35
     SW_ClearCookies = _SW_ClearCookies@0 @36
+    SW_SetCookieString = _SW_SetCookieString@12 @37

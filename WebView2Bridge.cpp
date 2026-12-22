@@ -34,6 +34,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <cctype>      /* v4.3.1：Cookie 串 URL 解码 / HTTP-date 解析 */
+#include <ctime>
 #include <thread>      /* v4.3：CDP 网关独立线程 */
 
 #pragma comment(lib, "ole32.lib")
@@ -59,8 +61,9 @@
    4.2.0 = 420（图标左边距可配 + 内存字节集图标 + 可选内置地址栏，颜色/高度可自定义）
    4.2.1 = 421（修复圆角白边：标题栏不再单独裁 RGN + DWM 边框色可配 + 缝隙填充）
    4.2.2 = 422（标题栏底部分隔线默认关闭且可配；前端细窄浅色滚动条）
-   4.3.0 = 430（CDP 局域网网关 / 浏览器指纹 / 启动前预设 Cookie） */
-#define BRIDGE_VERSION 430
+   4.3.0 = 430（CDP 局域网网关 / 浏览器指纹 / 启动前预设 Cookie）
+   4.3.1 = 431（Cookie 支持 JSON 对象/数组 + URL/Cookie 字符串两种格式） */
+#define BRIDGE_VERSION 431
 
 /* 单条 WebMessage 的分片阈值（字节）。小于该值原样发送，超过则自动切片。
    JadeView 的 Control/Bulk 双通道思路：控制消息走小包，大载荷分片。
@@ -2698,6 +2701,178 @@ BRIDGE_API void BRIDGE_CALL SW_SetFingerprint(const char* fpJsonGbk) {
     }
 }
 
+/* ---------------- v4.3.1：Cookie 双格式解析 ----------------
+   JSON 格式：{"name":...,"value":...} 或 [ {...}, {...} ]（批量）
+   URL/Cookie 字符串格式（浏览器 DevTools 里直接复制的那一串）：
+     "Cookie: sid=abc; token=xyz"
+     "sid=abc; token=xyz"
+     "sid=abc&token=xyz"                     ← URL query 风格，自动 URL 解码
+     "sid=abc; Path=/; Domain=app.local; Max-Age=604800; HttpOnly; Secure; SameSite=Lax"
+   属性段作用于最近一条 Cookie；属性出现在首条之前时作为后续默认值。 */
+static std::string TrimCookie(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') ++a;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    return s.substr(a, b - a);
+}
+static std::string UrlDecodeCookie(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '+') { o += ' '; continue; }
+        if (c == '%' && i + 2 < s.size() &&
+            std::isxdigit((unsigned char)s[i + 1]) && std::isxdigit((unsigned char)s[i + 2])) {
+            char h[3] = { s[i + 1], s[i + 2], 0 };
+            o += (char)std::strtol(h, nullptr, 16);
+            i += 2; continue;
+        }
+        o += c;
+    }
+    return o;
+}
+/* HTTP-date "Wed, 21 Oct 2026 07:28:00 GMT" -> Unix 秒；失败返回 -1 */
+static double CookieHttpDateToUnix(const std::string& s) {
+    char wd[8] = {}, mon[8] = {}, tz[8] = {};
+    int d = 0, y = 0, hh = 0, mm = 0, ss = 0;
+    if (std::sscanf(s.c_str(), "%3[A-Za-z], %d %3[A-Za-z] %d %d:%d:%d %3[A-Za-z]",
+                    wd, &d, mon, &y, &hh, &mm, &ss, tz) < 7) return -1;
+    static const char* kMon[] = { "jan","feb","mar","apr","may","jun",
+                                  "jul","aug","sep","oct","nov","dec" };
+    std::string ml = LowerCopy(mon);
+    int mo = 0;
+    for (int i = 0; i < 12; ++i) if (ml == kMon[i]) { mo = i + 1; break; }
+    if (!mo || y < 1970 || d < 1 || d > 31) return -1;
+    long long yy = y - (mo <= 2 ? 1 : 0);
+    long long era = (yy >= 0 ? yy : yy - 399) / 400;
+    unsigned yoe = (unsigned)(yy - era * 400);
+    unsigned doy = (153u * (unsigned)(mo + (mo > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    long long days = era * 146097 + (long long)doe - 719468;
+    return (double)(days * 86400 + hh * 3600 + mm * 60 + ss);
+}
+/* 单条 JSON 对象 -> CookieSpec */
+static bool ParseCookieJsonOne(const std::string& j, CookieSpec& c,
+                               const std::wstring& defDomain = L"",
+                               const std::wstring& defPath = L"/") {
+    c = CookieSpec();
+    c.name   = Utf8ToWide(JsonGetString(j, "name"));
+    c.value  = Utf8ToWide(JsonGetString(j, "value"));
+    c.domain = Utf8ToWide(JsonGetString(j, "domain"));
+    c.path   = Utf8ToWide(JsonGetString(j, "path"));
+    if (c.domain.empty()) c.domain = defDomain;
+    if (c.path.empty())   c.path   = defPath.empty() ? L"/" : defPath;
+    if (c.name.empty()) return false;
+    if (FindKey(j, "expires") != std::string::npos)
+        c.expires = (double)JsonGetInt(j, "expires");
+    c.httpOnly = JsonGetBool(j, "httpOnly", 0) ? TRUE : FALSE;
+    c.secure   = JsonGetBool(j, "secure", 0) ? TRUE : FALSE;
+    if (FindKey(j, "sameSite") != std::string::npos)
+        c.sameSite = JsonGetInt(j, "sameSite");
+    return true;
+}
+/* 从 JSON 数组文本里切出顶层 {...} 对象（跳过字符串内括号） */
+static std::vector<std::string> CookieJsonArrayItems(const std::string& j) {
+    std::vector<std::string> out;
+    int depth = 0;
+    bool inStr = false, esc = false;
+    size_t start = std::string::npos;
+    for (size_t i = 0; i < j.size(); ++i) {
+        char c = j[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '{') { if (depth == 0) start = i; ++depth; }
+        else if (c == '}') {
+            --depth;
+            if (depth == 0 && start != std::string::npos) {
+                out.push_back(j.substr(start, i - start + 1));
+                start = std::string::npos;
+            }
+        }
+    }
+    return out;
+}
+/* 解析 Cookie/URL 字符串；isQuery 回传是否走了 URL query 风格 */
+static std::vector<CookieSpec> ParseCookieString(const std::string& raw,
+        const std::wstring& defDomain, const std::wstring& defPath, bool* isQuery) {
+    std::vector<CookieSpec> out;
+    std::string s = TrimCookie(raw);
+    std::string low = LowerCopy(s.substr(0, 12));
+    size_t colon = low.find(':');
+    if (colon != std::string::npos &&
+        (low.compare(0, colon, "cookie") == 0 || low.compare(0, colon, "set-cookie") == 0))
+        s = TrimCookie(s.substr(colon + 1));
+    bool query = false;
+    char sep = ';';
+    if (s.find(';') == std::string::npos && s.find('&') != std::string::npos) {
+        sep = '&'; query = true;
+    }
+    if (isQuery) *isQuery = query;
+
+    std::wstring curDomain = defDomain;
+    std::wstring curPath = defPath.empty() ? L"/" : defPath;
+    std::vector<std::string> segs;
+    size_t i = 0;
+    while (true) {
+        size_t j = s.find(sep, i);
+        if (j == std::string::npos) j = s.size();
+        segs.push_back(TrimCookie(s.substr(i, j - i)));
+        if (j == s.size()) break;
+        i = j + 1;
+    }
+    for (const auto& seg : segs) {
+        if (seg.empty()) continue;
+        size_t eq = seg.find('=');
+        if (eq == std::string::npos) {
+            std::string a = LowerCopy(seg);          /* 无值属性，如 Secure / HttpOnly */
+            if (a == "secure" && !out.empty())   out.back().secure = TRUE;
+            if (a == "httponly" && !out.empty()) out.back().httpOnly = TRUE;
+            continue;
+        }
+        std::string key = LowerCopy(TrimCookie(seg.substr(0, eq)));
+        std::string val = TrimCookie(seg.substr(eq + 1));
+        if (!query && (key == "path" || key == "domain" || key == "expires" ||
+                       key == "max-age" || key == "secure" || key == "httponly" ||
+                       key == "samesite" || key == "priority" || key == "partitioned")) {
+            if (key == "path" && !val.empty()) {
+                curPath = Utf8ToWide(val);
+                if (!out.empty()) out.back().path = curPath;
+            } else if (key == "domain" && !val.empty()) {
+                if (val[0] == '.') val = val.substr(1);
+                curDomain = Utf8ToWide(val);
+                if (!out.empty()) out.back().domain = curDomain;
+            } else if (key == "expires" && !out.empty()) {
+                double e = CookieHttpDateToUnix(val);
+                if (e < 0 && !val.empty() && std::isdigit((unsigned char)val[0]))
+                    e = (double)std::atoll(val.c_str());
+                if (e >= 0) out.back().expires = e;
+            } else if (key == "max-age" && !out.empty()) {
+                out.back().expires = (double)(std::time(nullptr) + std::atoll(val.c_str()));
+            } else if (key == "secure" && !out.empty())   out.back().secure = TRUE;
+            else if (key == "httponly" && !out.empty())   out.back().httpOnly = TRUE;
+            else if (key == "samesite" && !out.empty()) {
+                std::string v = LowerCopy(val);
+                out.back().sameSite = (v == "none") ? 0 : (v == "strict" ? 2 : 1);
+            }
+            continue;
+        }
+        std::string name  = query ? UrlDecodeCookie(TrimCookie(seg.substr(0, eq))) : TrimCookie(seg.substr(0, eq));
+        std::string value = query ? UrlDecodeCookie(val) : val;
+        if (name.empty()) continue;
+        CookieSpec c;
+        c.name = Utf8ToWide(name);
+        c.value = Utf8ToWide(value);
+        c.domain = curDomain;
+        c.path = curPath;
+        out.push_back(c);
+    }
+    return out;
+}
+
 static void QueueApplyCookies() {
     if (g_ready && g_msgWnd) {
         UiCmd c;
@@ -2705,33 +2880,56 @@ static void QueueApplyCookies() {
         PostUiCmd(std::move(c));
     }
 }
-static void PushCookieSpec(const CookieSpec& c) {
+static void PushCookieSpecs(const std::vector<CookieSpec>& list) {
+    if (list.empty()) return;
     {
         std::lock_guard<std::mutex> lock(g_cookieMutex);
-        g_cookies.push_back(c);
+        g_cookies.insert(g_cookies.end(), list.begin(), list.end());
     }
     QueueApplyCookies();
 }
+static void PushCookieSpec(const CookieSpec& c) {
+    PushCookieSpecs(std::vector<CookieSpec>(1, c));
+}
 
-/* 完整 Cookie：JSON 字段 name / value / domain / path / expires(秒) /
+/* 通用 Cookie 入口（v4.3.1）：自动识别三种格式
+   ① {...}            JSON 单条完整配置
+   ② [ {...}, {...} ] JSON 数组批量
+   ③ sid=abc; token=x URL/Cookie 字符串（含 & query 风格与 Set-Cookie 属性）
+   JSON 字段 name / value / domain / path / expires(秒) /
    httpOnly(0/1) / secure(0/1) / sameSite(0=None,1=Lax,2=Strict) */
 BRIDGE_API void BRIDGE_CALL SW_AddCookie(const char* cookieJsonGbk) {
     if (!cookieJsonGbk || !cookieJsonGbk[0]) return;
-    std::string j = GbkToUtf8(cookieJsonGbk);
-    CookieSpec c;
-    c.name   = Utf8ToWide(JsonGetString(j, "name"));
-    c.value  = Utf8ToWide(JsonGetString(j, "value"));
-    c.domain = Utf8ToWide(JsonGetString(j, "domain"));
-    c.path   = Utf8ToWide(JsonGetString(j, "path"));
-    if (c.path.empty()) c.path = L"/";
-    if (c.name.empty()) return;
-    if (FindKey(j, "expires") != std::string::npos)
-        c.expires = (double)JsonGetInt(j, "expires");
-    c.httpOnly = JsonGetBool(j, "httpOnly", 0) ? TRUE : FALSE;
-    c.secure   = JsonGetBool(j, "secure", 0) ? TRUE : FALSE;
-    if (FindKey(j, "sameSite") != std::string::npos)
-        c.sameSite = JsonGetInt(j, "sameSite");
-    PushCookieSpec(c);
+    std::string j = TrimCookie(GbkToUtf8(cookieJsonGbk));
+    if (j.empty()) return;
+    if (j[0] == '[') {
+        std::vector<CookieSpec> list;
+        for (const auto& item : CookieJsonArrayItems(j)) {
+            CookieSpec c;
+            if (ParseCookieJsonOne(item, c)) list.push_back(c);
+        }
+        PushCookieSpecs(list);
+    } else if (j[0] == '{') {
+        CookieSpec c;
+        if (ParseCookieJsonOne(j, c)) PushCookieSpec(c);
+    } else {
+        PushCookieSpecs(ParseCookieString(j, L"", L"/", nullptr));
+    }
+}
+
+/* URL / Cookie 字符串格式专用入口：可指定默认域名与路径。
+   cookieStr 支持 "Cookie: a=1; b=2"、"a=1&b=2"、"a=1; Path=/; Max-Age=3600; HttpOnly"。
+   domain 用主机名不带协议；path 传空自动用 "/"。串内的 Domain/Path 属性优先。 */
+BRIDGE_API int BRIDGE_CALL SW_SetCookieString(const char* cookieStrGbk,
+                                              const char* domainGbk, const char* pathGbk) {
+    if (!cookieStrGbk || !cookieStrGbk[0]) return 0;
+    std::wstring domain = Utf8ToWide(GbkToUtf8(domainGbk ? domainGbk : ""));
+    std::wstring path   = Utf8ToWide(GbkToUtf8(pathGbk ? pathGbk : ""));
+    if (path.empty()) path = L"/";
+    std::string s = GbkToUtf8(cookieStrGbk);
+    std::vector<CookieSpec> list = ParseCookieString(s, domain, path, nullptr);
+    PushCookieSpecs(list);
+    return (int)list.size();     /* 返回成功解析的 Cookie 条数，便于易语言里判断 */
 }
 
 /* 简易 Cookie：四项文本，path 传空自动用 "/" */
